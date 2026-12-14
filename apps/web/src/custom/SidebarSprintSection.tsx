@@ -49,6 +49,9 @@ const BLOCKED_ONLY_KEY = "custom:sprint-blocked-only";
 const GROUP_BY_KEY = "custom:sprint-group-by";
 const NO_DELIVERY = "no-delivery";
 
+const isProductDelivery = (issue: { readonly type: string }) =>
+  /product delivery/i.test(issue.type);
+
 type GroupBy = "person" | "delivery";
 const UNASSIGNED = "unassigned";
 
@@ -390,6 +393,69 @@ export function SidebarSprintSection({
   };
   const openTotal = groups.reduce((sum, g) => sum + g.openCount, 0);
 
+  const passesFilters = (i: SprintIssue) =>
+    (showDone || i.statusCategory !== "done") && (!blockedOnly || i.blocking.level !== null);
+  /** The sprint's tickets that implement a Product Delivery, whoever they're assigned to. */
+  const implementersOf = (issue: SprintIssue): ReadonlyArray<SprintIssue> =>
+    issues.kind !== "ready" || !isProductDelivery(issue)
+      ? []
+      : issues.data.filter(
+          (i) =>
+            i.delivery?.kind === "Product Delivery" &&
+            i.delivery.key === issue.key &&
+            passesFilters(i),
+        );
+
+  const renderRow = (
+    issue: SprintIssue,
+    options: {
+      readonly nested?: boolean;
+      readonly childCount?: number;
+      readonly otherAssignee?: string | null;
+    },
+  ) => {
+    const marker = blockMarker(issue.blocking);
+    return (
+      <button
+        type="button"
+        className={cn(
+          "flex w-full min-w-0 items-center gap-2 rounded-md py-1 pe-2 text-left text-xs hover:bg-sidebar-row-hover",
+          options.nested ? "ps-2" : "ps-5",
+          selectedKey === issue.key && "bg-sidebar-row-selected",
+          issue.statusCategory === "done" && "opacity-60",
+        )}
+        aria-label={`${issue.key}: ${issue.summary} (${issue.status}${marker ? `, ${marker.label}` : ""}${
+          options.nested && issue.delivery ? `, implements ${issue.delivery.key}` : ""
+        }${options.otherAssignee ? `, assigned to ${options.otherAssignee}` : ""})`}
+        onClick={() => setSelectedKey(issue.key)}
+      >
+        <StatusMarker issue={issue} />
+        <span className="shrink-0 font-mono text-2xs text-sidebar-muted-foreground">
+          {issue.key}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-sidebar-foreground">{issue.summary}</span>
+        {options.otherAssignee ? (
+          <span className="max-w-20 shrink-0 truncate text-2xs text-sidebar-muted-foreground">
+            {options.otherAssignee}
+          </span>
+        ) : null}
+        {options.childCount ? (
+          <span
+            className="flex shrink-0 items-center gap-0.5 rounded border border-sidebar-border px-1 text-2xs text-sidebar-muted-foreground"
+            aria-label={`Product Delivery, ${options.childCount} implementing ticket${options.childCount === 1 ? "" : "s"}`}
+          >
+            <LayersIcon className="size-2.5" aria-hidden />
+            {options.childCount}
+          </span>
+        ) : null}
+        {groupBy === "person" && !options.nested ? (
+          <DeliveryMarker issue={issue} group={deliveryFor(issue)} />
+        ) : null}
+        <PullRequestBadge prs={prsFor(issue.key)} />
+      </button>
+    );
+  };
+
   const iconButton =
     "rounded p-1 text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground disabled:opacity-40 disabled:hover:bg-transparent";
 
@@ -517,13 +583,21 @@ export function SidebarSprintSection({
               </p>
             ) : (
               groups.map((group) => {
-                const visible = group.issues.filter(
-                  (i) =>
-                    (showDone || i.statusCategory !== "done") &&
-                    (!blockedOnly || i.blocking.level !== null),
-                );
+                const visible = group.issues.filter(passesFilters);
                 // The blocked-only view hides people with nothing blocked and opens the rest.
                 if (blockedOnly && visible.length === 0) return null;
+                // A ticket shows under its Product Delivery when both are in this group.
+                const visibleKeys = new Set(visible.map((i) => i.key));
+                const topLevel =
+                  groupBy === "person"
+                    ? visible.filter(
+                        (i) =>
+                          !(
+                            i.delivery?.kind === "Product Delivery" &&
+                            visibleKeys.has(i.delivery.key)
+                          ),
+                      )
+                    : visible;
                 const open = blockedOnly || isGroupOpen(group.id);
                 const blockedCount = group.issues.filter(
                   (i) => i.blocking.level === "blocked" && i.blocking.external,
@@ -607,36 +681,30 @@ export function SidebarSprintSection({
                             All done.
                           </li>
                         ) : (
-                          visible.map((issue) => (
-                            <li key={issue.key}>
-                              <button
-                                type="button"
-                                className={cn(
-                                  "flex w-full min-w-0 items-center gap-2 rounded-md py-1 ps-5 pe-2 text-left text-xs hover:bg-sidebar-row-hover",
-                                  selectedKey === issue.key && "bg-sidebar-row-selected",
-                                  issue.statusCategory === "done" && "opacity-60",
-                                )}
-                                aria-label={`${issue.key}: ${issue.summary} (${issue.status}${
-                                  blockMarker(issue.blocking)
-                                    ? `, ${blockMarker(issue.blocking)!.label}`
-                                    : ""
-                                })`}
-                                onClick={() => setSelectedKey(issue.key)}
-                              >
-                                <StatusMarker issue={issue} />
-                                <span className="shrink-0 font-mono text-2xs text-sidebar-muted-foreground">
-                                  {issue.key}
-                                </span>
-                                <span className="min-w-0 flex-1 truncate text-sidebar-foreground">
-                                  {issue.summary}
-                                </span>
-                                {groupBy === "person" ? (
-                                  <DeliveryMarker issue={issue} group={deliveryFor(issue)} />
+                          topLevel.map((issue) => {
+                            const children = groupBy === "person" ? implementersOf(issue) : [];
+                            return (
+                              <li key={issue.key}>
+                                {renderRow(issue, { childCount: children.length })}
+                                {children.length > 0 ? (
+                                  // Tickets implementing this Product Delivery hang under it.
+                                  <ul className="ms-[1.6rem] border-s border-sidebar-border">
+                                    {children.map((child) => (
+                                      <li key={child.key}>
+                                        {renderRow(child, {
+                                          nested: true,
+                                          otherAssignee:
+                                            child.assignee?.id !== issue.assignee?.id
+                                              ? (child.assignee?.name ?? "Unassigned")
+                                              : null,
+                                        })}
+                                      </li>
+                                    ))}
+                                  </ul>
                                 ) : null}
-                                <PullRequestBadge prs={prsFor(issue.key)} />
-                              </button>
-                            </li>
-                          ))
+                              </li>
+                            );
+                          })
                         )}
                       </ul>
                     ) : null}
