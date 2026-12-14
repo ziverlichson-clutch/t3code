@@ -145,6 +145,7 @@ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerAdvanceToNextThread } from "../advanceToNextThread";
 import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
 import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+import { SidebarSprintSection } from "~/custom/SidebarSprintSection";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -4282,6 +4283,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ) : null}
         </SidebarGroup>
       </SidebarContent>
+      <SidebarSprintSection
+        onStartThread={(prompt) => {
+          const projectRef = resolveThreadActionProjectRef({
+            activeDraftThread: newThreadContext.activeDraftThread,
+            activeThread: newThreadContext.activeThread ?? undefined,
+            defaultProjectRef: newThreadContext.defaultProjectRef,
+            handleNewThread,
+          });
+          if (!projectRef) {
+            openCommandPalette({ open: "new-thread-in" });
+            return;
+          }
+          if (isMobile) setOpenMobile(false);
+          // A ticket gets its own worktree, branched fresh from origin.
+          void handleNewThread(projectRef, { prompt, envMode: "worktree", startFromOrigin: true });
+        }}
+      />
       <SidebarChromeFooter isElectron={isElectron} />
     </SidebarFolderDrop>
   );
