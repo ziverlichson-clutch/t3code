@@ -395,16 +395,83 @@ export function SidebarSprintSection({
 
   const passesFilters = (i: SprintIssue) =>
     (showDone || i.statusCategory !== "done") && (!blockedOnly || i.blocking.level !== null);
-  /** The sprint's tickets that implement a Product Delivery, whoever they're assigned to. */
-  const implementersOf = (issue: SprintIssue): ReadonlyArray<SprintIssue> =>
-    issues.kind !== "ready" || !isProductDelivery(issue)
+  const sprintKeys = new Set(issues.kind === "ready" ? issues.data.map((i) => i.key) : []);
+  /**
+   * The sprint ticket this one nests under: the Product Delivery it implements, else its parent
+   * (an epic, or a task for a subtask). Null when neither is in the sprint.
+   */
+  const nestParentOf = (i: SprintIssue): string | null => {
+    if (i.delivery?.kind === "Product Delivery" && sprintKeys.has(i.delivery.key)) {
+      return i.delivery.key;
+    }
+    return i.parent && sprintKeys.has(i.parent.key) ? i.parent.key : null;
+  };
+  /** Everything nested directly under a ticket, whoever it's assigned to. */
+  const childrenOf = (issue: SprintIssue): ReadonlyArray<SprintIssue> =>
+    issues.kind !== "ready"
       ? []
-      : issues.data.filter(
-          (i) =>
-            i.delivery?.kind === "Product Delivery" &&
-            i.delivery.key === issue.key &&
-            passesFilters(i),
-        );
+      : issues.data.filter((i) => nestParentOf(i) === issue.key && passesFilters(i));
+  // Parents with a few children start open; big epics start closed. A click flips the default.
+  const [toggledParents, setToggledParents] = useState<ReadonlySet<string>>(new Set());
+  const isParentOpen = (key: string, childCount: number) =>
+    childCount <= 6 !== toggledParents.has(key);
+  const toggleParent = (key: string) =>
+    setToggledParents((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
+  const renderTree = (
+    issue: SprintIssue,
+    depth: number,
+    ancestors: ReadonlySet<string>,
+    parentAssigneeId: string | null,
+  ) => {
+    // Jira links can loop; a ticket never nests inside itself.
+    const children =
+      groupBy === "person" && depth < 4
+        ? childrenOf(issue).filter((c) => !ancestors.has(c.key))
+        : [];
+    const expanded = children.length > 0 && isParentOpen(issue.key, children.length);
+    const nextAncestors = new Set([...ancestors, issue.key]);
+    return (
+      <li key={issue.key}>
+        <div className="relative">
+          {children.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => toggleParent(issue.key)}
+              className="absolute top-1/2 left-0.5 z-10 -translate-y-1/2 rounded p-0.5 text-sidebar-muted-foreground hover:text-sidebar-foreground"
+              aria-expanded={expanded}
+              aria-label={`${expanded ? "Hide" : "Show"} ${children.length} ticket${children.length === 1 ? "" : "s"} under ${issue.key}`}
+            >
+              <ChevronRightIcon
+                className={cn("size-3 transition-transform", expanded && "rotate-90")}
+                aria-hidden
+              />
+            </button>
+          ) : null}
+          {renderRow(issue, {
+            nested: depth > 0,
+            childCount: children.length,
+            otherAssignee:
+              depth > 0 && issue.assignee?.id !== parentAssigneeId
+                ? (issue.assignee?.name ?? "Unassigned")
+                : null,
+          })}
+        </div>
+        {expanded ? (
+          <ul className="ms-[1.6rem] border-s border-sidebar-border">
+            {children.map((child) =>
+              renderTree(child, depth + 1, nextAncestors, issue.assignee?.id ?? null),
+            )}
+          </ul>
+        ) : null}
+      </li>
+    );
+  };
 
   const renderRow = (
     issue: SprintIssue,
@@ -420,12 +487,12 @@ export function SidebarSprintSection({
         type="button"
         className={cn(
           "flex w-full min-w-0 items-center gap-2 rounded-md py-1 pe-2 text-left text-xs hover:bg-sidebar-row-hover",
-          options.nested ? "ps-2" : "ps-5",
+          options.nested ? (options.childCount ? "ps-5" : "ps-2") : "ps-5",
           selectedKey === issue.key && "bg-sidebar-row-selected",
           issue.statusCategory === "done" && "opacity-60",
         )}
         aria-label={`${issue.key}: ${issue.summary} (${issue.status}${marker ? `, ${marker.label}` : ""}${
-          options.nested && issue.delivery ? `, implements ${issue.delivery.key}` : ""
+          options.nested && nestParentOf(issue) ? `, under ${nestParentOf(issue)}` : ""
         }${options.otherAssignee ? `, assigned to ${options.otherAssignee}` : ""})`}
         onClick={() => setSelectedKey(issue.key)}
       >
@@ -442,7 +509,9 @@ export function SidebarSprintSection({
         {options.childCount ? (
           <span
             className="flex shrink-0 items-center gap-0.5 rounded border border-sidebar-border px-1 text-2xs text-sidebar-muted-foreground"
-            aria-label={`Product Delivery, ${options.childCount} implementing ticket${options.childCount === 1 ? "" : "s"}`}
+            aria-label={`${issue.type}, ${options.childCount} ${
+              isProductDelivery(issue) ? "implementing ticket" : "child work item"
+            }${options.childCount === 1 ? "" : "s"} in this sprint`}
           >
             <LayersIcon className="size-2.5" aria-hidden />
             {options.childCount}
@@ -586,17 +655,14 @@ export function SidebarSprintSection({
                 const visible = group.issues.filter(passesFilters);
                 // The blocked-only view hides people with nothing blocked and opens the rest.
                 if (blockedOnly && visible.length === 0) return null;
-                // A ticket shows under its Product Delivery when both are in this group.
+                // A ticket shows under its Product Delivery or parent when both are in this group.
                 const visibleKeys = new Set(visible.map((i) => i.key));
                 const topLevel =
                   groupBy === "person"
-                    ? visible.filter(
-                        (i) =>
-                          !(
-                            i.delivery?.kind === "Product Delivery" &&
-                            visibleKeys.has(i.delivery.key)
-                          ),
-                      )
+                    ? visible.filter((i) => {
+                        const parent = nestParentOf(i);
+                        return parent === null || !visibleKeys.has(parent);
+                      })
                     : visible;
                 const open = blockedOnly || isGroupOpen(group.id);
                 const blockedCount = group.issues.filter(
@@ -681,30 +747,9 @@ export function SidebarSprintSection({
                             All done.
                           </li>
                         ) : (
-                          topLevel.map((issue) => {
-                            const children = groupBy === "person" ? implementersOf(issue) : [];
-                            return (
-                              <li key={issue.key}>
-                                {renderRow(issue, { childCount: children.length })}
-                                {children.length > 0 ? (
-                                  // Tickets implementing this Product Delivery hang under it.
-                                  <ul className="ms-[1.6rem] border-s border-sidebar-border">
-                                    {children.map((child) => (
-                                      <li key={child.key}>
-                                        {renderRow(child, {
-                                          nested: true,
-                                          otherAssignee:
-                                            child.assignee?.id !== issue.assignee?.id
-                                              ? (child.assignee?.name ?? "Unassigned")
-                                              : null,
-                                        })}
-                                      </li>
-                                    ))}
-                                  </ul>
-                                ) : null}
-                              </li>
-                            );
-                          })
+                          topLevel.map((issue) =>
+                            renderTree(issue, 0, new Set(), issue.assignee?.id ?? null),
+                          )
                         )}
                       </ul>
                     ) : null}

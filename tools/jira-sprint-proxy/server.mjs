@@ -156,6 +156,13 @@ async function sprintIssues(config, sprintId) {
       assignee: person(i.fields.assignee),
       blocking: blockingFor(i, linkedByKey, config.ownTeam),
       delivery: deliveryOf(i),
+      parent: i.fields.parent
+        ? {
+            key: i.fields.parent.key,
+            type: i.fields.parent.fields?.issuetype?.name ?? "",
+            summary: i.fields.parent.fields?.summary ?? "",
+          }
+        : null,
     })),
   };
 }
@@ -280,9 +287,10 @@ async function issueDetails(config, key) {
     issuePullRequests(config, key),
   ]);
   const f = i.fields;
-  const [linkedByKey, epicOtherTeams] = await Promise.all([
+  const [linkedByKey, epicOtherTeams, children] = await Promise.all([
     fetchLinkedIssues(jira, config, [i]),
     otherTeamsInEpic(config, f.parent?.key, i.key),
+    childWorkItems(config, i),
   ]);
   const linkedTeam = (key) => linkedByKey[key]?.fields?.[TEAM_FIELD]?.name ?? null;
   const linked = (other) => ({
@@ -315,6 +323,16 @@ async function issueDetails(config, key) {
     blocking: blockingFor(i, linkedByKey, config.ownTeam),
     epicOtherTeams,
     subtasks: (f.subtasks ?? []).map(linked),
+    issueType: f.issuetype?.name ?? "",
+    children,
+    // Product Deliveries this ticket implements (its delivery, besides its parent epic).
+    implementsDeliveries: (f.issuelinks ?? [])
+      .filter(
+        (l) =>
+          l.type?.outward === "implements" &&
+          /product delivery/i.test(l.outwardIssue?.fields?.issuetype?.name ?? ""),
+      )
+      .map((l) => linked(l.outwardIssue)),
     pullRequests: prs.pullRequests,
     pullRequestsError: prs.error,
     comments: (f.comment?.comments ?? []).slice(-15).map((c) => ({
@@ -322,6 +340,33 @@ async function issueDetails(config, key) {
       author: c.author?.displayName ?? "Someone",
       created: c.created,
       body: adfBlockList(c.body),
+    })),
+  };
+}
+
+// An epic's child work items, or the tickets implementing a Product Delivery.
+async function childWorkItems(config, issue) {
+  const type = issue.fields.issuetype?.name ?? "";
+  const jql = /product delivery/i.test(type)
+    ? `issue in linkedIssues("${issue.key}", "is implemented by") ORDER BY Rank ASC`
+    : /epic/i.test(type)
+      ? `parent = ${issue.key} ORDER BY Rank ASC`
+      : null;
+  if (jql === null) return null;
+  const page = await jira(config, "/rest/api/3/search/jql", {
+    jql,
+    fields: ["summary", "status", "assignee", TEAM_FIELD],
+    maxResults: 100,
+  });
+  return {
+    relation: /product delivery/i.test(type) ? "Implemented by" : "Child work items",
+    issues: (page.issues ?? []).map((c) => ({
+      key: c.key,
+      summary: c.fields.summary ?? "",
+      status: c.fields.status?.name ?? "",
+      statusCategory: c.fields.status?.statusCategory?.key ?? "new",
+      assignee: c.fields.assignee?.displayName ?? null,
+      team: c.fields[TEAM_FIELD]?.name ?? null,
     })),
   };
 }

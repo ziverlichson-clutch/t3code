@@ -63,6 +63,8 @@ export interface SprintIssue {
   readonly assignee: Person | null;
   readonly blocking: Blocking;
   readonly delivery: DeliveryRef | null;
+  /** The parent work item: an epic, or a task for a subtask. */
+  readonly parent: { readonly key: string; readonly type: string; readonly summary: string } | null;
 }
 
 /** The Product Delivery a ticket implements, or else its epic. */
@@ -191,6 +193,16 @@ export interface IssueDetails {
     readonly issues: ReadonlyArray<LinkedIssue & { readonly assignee: string | null }>;
   }>;
   readonly subtasks: ReadonlyArray<LinkedIssue>;
+  readonly issueType: string;
+  /** An epic's child work items, or the tickets implementing a Product Delivery. */
+  readonly children: {
+    readonly relation: string;
+    readonly issues: ReadonlyArray<
+      LinkedIssue & { readonly assignee: string | null; readonly team: string | null }
+    >;
+  } | null;
+  /** Product Deliveries this ticket implements. */
+  readonly implementsDeliveries: ReadonlyArray<LinkedIssue>;
   readonly pullRequests: ReadonlyArray<PullRequest>;
   readonly pullRequestsError: string | null;
   readonly comments: ReadonlyArray<{

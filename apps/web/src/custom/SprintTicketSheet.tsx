@@ -497,6 +497,67 @@ function Dependencies({
   );
 }
 
+/** Where the ticket sits: what it belongs to, and the work items under it. */
+function Hierarchy({
+  issue,
+  onOpen,
+}: {
+  readonly issue: IssueDetails;
+  readonly onOpen: (key: string) => void;
+}) {
+  const parents = [
+    ...(issue.parent ? [{ ...issue.parent, label: "Parent" }] : []),
+    ...issue.implementsDeliveries.map((d) => ({ ...d, label: "Implements" })),
+  ];
+  const children = issue.children?.issues ?? [];
+  if (parents.length === 0 && children.length === 0) return null;
+  const done = children.filter((c) => c.statusCategory === "done").length;
+  return (
+    <Section title="Hierarchy">
+      {parents.length > 0 ? (
+        <div className="-mx-2 flex flex-col">
+          {parents.map((p) => (
+            <LinkedRow key={`${p.label}:${p.key}`} issue={p} label={p.label} onOpen={onOpen} />
+          ))}
+        </div>
+      ) : null}
+      {children.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-muted-foreground">
+              {issue.children?.relation} · {done}/{children.length} done
+            </span>
+            <span className="h-1 flex-1 overflow-hidden rounded-full bg-muted">
+              <span
+                className="block h-full rounded-full bg-success"
+                style={{ width: `${Math.round((done / children.length) * 100)}%` }}
+              />
+            </span>
+          </div>
+          <div className="-mx-2 flex flex-col border-s ps-1 ms-2">
+            {children
+              .toSorted(
+                (a, b) =>
+                  (a.statusCategory === "done" ? 1 : 0) - (b.statusCategory === "done" ? 1 : 0),
+              )
+              .map((child) => (
+                <DependencyRow
+                  key={child.key}
+                  dep={{
+                    ...child,
+                    relation: issue.children?.relation ?? "child",
+                    otherTeam: false,
+                  }}
+                  onOpen={onOpen}
+                />
+              ))}
+          </div>
+        </div>
+      ) : null}
+    </Section>
+  );
+}
+
 /** The Product Delivery or epic this ticket is part of, with every team's share of it. */
 function DeliverySection({
   delivery,
@@ -727,6 +788,7 @@ export function SprintTicketSheet({
                   </div>
                 ) : null}
               </dl>
+              <Hierarchy issue={issue} onOpen={onOpenIssue} />
               <Dependencies
                 issue={issue}
                 delivery={delivery}
