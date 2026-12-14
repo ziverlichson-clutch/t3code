@@ -51,7 +51,7 @@ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUp
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { openWebLinkInApp, SPRINT_ROOM_URL } from "~/custom/sprintRoom";
+import { openWebLinkInApp, useSprintRoomUrl } from "~/custom/sprintRoom";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -246,6 +246,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
   const [hiddenEntries] = useHiddenNavigationEntries();
+  const sprintRoomUrl = useSprintRoomUrl();
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -322,14 +323,16 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               onClick={handleIssuesClick}
             />
           ) : null}
-          <SidebarUtilityItem
-            icon={<KanbanSquareIcon />}
-            label={gt`Sprint Room`}
-            onClick={() => {
-              closeMobileSidebar();
-              openWebLinkInApp(SPRINT_ROOM_URL);
-            }}
-          />
+          {sprintRoomUrl !== null ? (
+            <SidebarUtilityItem
+              icon={<KanbanSquareIcon />}
+              label={gt`Sprint Room`}
+              onClick={() => {
+                closeMobileSidebar();
+                openWebLinkInApp(sprintRoomUrl);
+              }}
+            />
+          ) : null}
           {!hiddenEntries.includes("usage") ? (
             <SidebarUtilityItem
               icon={<ChartNoAxesColumnIcon />}

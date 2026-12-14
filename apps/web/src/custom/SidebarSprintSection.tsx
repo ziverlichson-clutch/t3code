@@ -15,10 +15,15 @@ import {
 import { useEffect, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { m } from "~/i18n/messages";
+import { PULL_REQUEST_STATE_PRESENTATION } from "~/components/pullRequest/pullRequestIcons";
 
 import {
   errorMessage,
   fetchSprintIssues,
+  fetchSprintPullRequests,
+  leadingPullRequestState,
+  type PullRequestRef,
   fetchSprints,
   type SprintIssue,
   type SprintList,
@@ -71,6 +76,22 @@ function groupByAssignee(issues: ReadonlyArray<SprintIssue>, me: string): Readon
       openCount: g.issues.filter((i) => i.statusCategory !== "done").length,
     }))
     .toSorted((a, b) => (a.id === me ? -1 : b.id === me ? 1 : a.name.localeCompare(b.name)));
+}
+
+function PullRequestBadge({ prs }: { readonly prs: ReadonlyArray<PullRequestRef> }) {
+  const state = leadingPullRequestState(prs);
+  if (state === null) return null;
+  const presentation = PULL_REQUEST_STATE_PRESENTATION[state];
+  const Icon = presentation.Icon;
+  return (
+    <span
+      className={cn("flex shrink-0 items-center gap-0.5 text-2xs", presentation.toneClassName)}
+      aria-label={`${prs.length} pull request${prs.length === 1 ? "" : "s"}, ${m(presentation.label).toLowerCase()}`}
+    >
+      <Icon className="size-3" aria-hidden />
+      {prs.length > 1 ? <span className="tabular-nums">{prs.length}</span> : null}
+    </span>
+  );
 }
 
 function sprintDates(start: string | null, end: string | null): string {
@@ -143,6 +164,33 @@ export function SidebarSprintSection({
       window.clearInterval(timer);
     };
   }, [sprintId, refreshTick]);
+
+  // PRs come from a slower GitHub search, so tickets show first and PR badges fill in after.
+  const [loadedPrs, setLoadedPrs] = useState<{
+    readonly sprintId: number;
+    readonly byKey: Readonly<Record<string, ReadonlyArray<PullRequestRef>>>;
+  } | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the sprint's GitHub PRs from the local helper
+  useEffect(() => {
+    if (sprintId === null) return;
+    let cancelled = false;
+    const load = (refresh: boolean) =>
+      fetchSprintPullRequests(sprintId, refresh).then(
+        (data) => {
+          if (!cancelled) setLoadedPrs({ sprintId, byKey: data.byKey });
+        },
+        // A GitHub outage only hides the badges; the ticket list stays useful.
+        () => undefined,
+      );
+    void load(refreshTick > 0);
+    const timer = window.setInterval(() => void load(false), POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sprintId, refreshTick]);
+  const prsFor = (key: string): ReadonlyArray<PullRequestRef> =>
+    loadedPrs !== null && loadedPrs.sprintId === sprintId ? (loadedPrs.byKey[key] ?? []) : [];
 
   const toggleCollapsed = () => {
     const next = !collapsed;
@@ -325,9 +373,10 @@ export function SidebarSprintSection({
                                 <span className="shrink-0 font-mono text-2xs text-sidebar-muted-foreground">
                                   {issue.key}
                                 </span>
-                                <span className="truncate text-sidebar-foreground">
+                                <span className="min-w-0 flex-1 truncate text-sidebar-foreground">
                                   {issue.summary}
                                 </span>
+                                <PullRequestBadge prs={prsFor(issue.key)} />
                               </button>
                             </li>
                           ))

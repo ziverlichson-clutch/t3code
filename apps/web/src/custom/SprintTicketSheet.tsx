@@ -7,12 +7,17 @@ import { useEffect, useState } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { Sheet, SheetDescription, SheetPopup, SheetTitle } from "~/components/ui/sheet";
+import { PULL_REQUEST_STATE_PRESENTATION } from "~/components/pullRequest/pullRequestIcons";
+import { m } from "~/i18n/messages";
+
+import { openWebLinkInApp } from "./sprintRoom";
 
 import {
   errorMessage,
   fetchIssue,
   type IssueDetails,
   type LinkedIssue,
+  type PullRequest,
   STATUS_DOT,
   type TextBlock,
 } from "./sprintApi";
@@ -91,6 +96,44 @@ function LinkedRow({
       <span className="shrink-0 font-mono text-muted-foreground text-xs">{issue.key}</span>
       <span className="min-w-0 flex-1 truncate">{issue.summary}</span>
       <span className="shrink-0 text-muted-foreground text-xs">{issue.status}</span>
+    </button>
+  );
+}
+
+const REVIEW_LABEL: Record<NonNullable<PullRequest["review"]>, string> = {
+  APPROVED: "Approved",
+  CHANGES_REQUESTED: "Changes requested",
+  REVIEW_REQUIRED: "Review required",
+};
+
+function PullRequestRow({
+  pr,
+  onOpen,
+}: {
+  readonly pr: PullRequest;
+  readonly onOpen: (url: string) => void;
+}) {
+  const presentation = PULL_REQUEST_STATE_PRESENTATION[pr.state];
+  const Icon = presentation.Icon;
+  const meta = [
+    m(presentation.label),
+    pr.state === "open" && pr.review ? REVIEW_LABEL[pr.review] : null,
+    pr.author,
+    formatDate(pr.mergedAt ?? pr.updatedAt),
+  ].filter(Boolean);
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(pr.url)}
+      className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted"
+    >
+      <Icon className={cn("mt-0.5 size-4 shrink-0", presentation.toneClassName)} aria-hidden />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{pr.title}</span>
+        <span className="truncate text-muted-foreground text-xs">
+          {pr.repo}#{pr.number} · {meta.join(" · ")}
+        </span>
+      </span>
     </button>
   );
 }
@@ -249,6 +292,28 @@ export function SprintTicketSheet({
               </dl>
               <Section title="Description">
                 <Blocks blocks={issue.description} />
+              </Section>
+              <Section title={`Pull requests (${issue.pullRequests.length})`}>
+                {issue.pullRequestsError !== null ? (
+                  <p className="text-muted-foreground text-sm">{issue.pullRequestsError}</p>
+                ) : issue.pullRequests.length === 0 ? (
+                  <p className="text-muted-foreground text-sm">
+                    No PR mentions {issue.key} in its title or description.
+                  </p>
+                ) : (
+                  <div className="-mx-2 flex flex-col">
+                    {issue.pullRequests.map((pr) => (
+                      <PullRequestRow
+                        key={pr.url}
+                        pr={pr}
+                        onOpen={(url) => {
+                          onClose();
+                          openWebLinkInApp(url);
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
               </Section>
               {issue.subtasks.length > 0 ? (
                 <Section title={`Subtasks (${issue.subtasks.length})`}>

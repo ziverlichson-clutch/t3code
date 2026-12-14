@@ -33,6 +33,23 @@ export interface SprintIssue {
   readonly assignee: Person | null;
 }
 
+export type PullRequestState = "open" | "draft" | "merged" | "closed";
+
+export interface PullRequestRef {
+  readonly repo: string;
+  readonly number: number;
+  readonly state: PullRequestState;
+  readonly url: string;
+}
+
+export interface PullRequest extends PullRequestRef {
+  readonly title: string;
+  readonly review: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
+  readonly author: string | null;
+  readonly updatedAt: string;
+  readonly mergedAt: string | null;
+}
+
 export interface TextBlock {
   readonly id: number;
   readonly kind: "p" | "h" | "li" | "code";
@@ -65,6 +82,8 @@ export interface IssueDetails {
   readonly description: ReadonlyArray<TextBlock>;
   readonly links: ReadonlyArray<LinkedIssue & { readonly relation: string }>;
   readonly subtasks: ReadonlyArray<LinkedIssue>;
+  readonly pullRequests: ReadonlyArray<PullRequest>;
+  readonly pullRequestsError: string | null;
   readonly comments: ReadonlyArray<{
     readonly id: string;
     readonly author: string;
@@ -96,6 +115,17 @@ export const fetchSprintIssues = (sprintId: number, refresh: boolean) =>
     refresh,
   );
 
+export const fetchSprintPullRequests = (sprintId: number, refresh: boolean) =>
+  get<{
+    readonly sprintId: number;
+    readonly byKey: Readonly<Record<string, ReadonlyArray<PullRequestRef>>>;
+  }>(`/sprint-prs?id=${sprintId}`, refresh);
+
+export const fetchSprintRoomUrl = () =>
+  get<{ readonly sprintRoomUrl: string | null }>("/config", false).then(
+    (config) => config.sprintRoomUrl,
+  );
+
 export const fetchIssue = (key: string, refresh: boolean) =>
   get<IssueDetails>(`/issue?key=${encodeURIComponent(key)}`, refresh);
 
@@ -104,6 +134,16 @@ export const STATUS_DOT: Record<string, string> = {
   indeterminate: "bg-info",
   done: "bg-success",
 };
+
+/** The state that best describes a ticket's PRs: open work first, then merged. */
+export function leadingPullRequestState(
+  prs: ReadonlyArray<PullRequestRef>,
+): PullRequestState | null {
+  for (const state of ["open", "draft", "merged", "closed"] as const) {
+    if (prs.some((pr) => pr.state === state)) return state;
+  }
+  return null;
+}
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

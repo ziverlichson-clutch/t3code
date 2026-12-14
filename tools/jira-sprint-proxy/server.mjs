@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Serves the team's Jira sprint to the T3 sidebar; Jira Cloud sends no CORS headers.
 // Binds 127.0.0.1 only. Reads ~/.config/t3-sprint/credentials.json (mode 600: site, email,
-// token, project, cloudId for scoped tokens) and team.json (name, boardId, members).
+// token, project, cloudId for scoped tokens) and team.json (name, boardId, members, github,
+// sprintRoomUrl). Nothing private lives in the repo.
 import * as NodeHttp from "node:http";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+
+import { pullRequestsByKey, pullRequestsForKey } from "./github.mjs";
 
 const PORT = Number(process.env.T3_SPRINT_PORT ?? 47621);
 const CONFIG_DIR = NodePath.join(NodeOS.homedir(), ".config", "t3-sprint");
@@ -35,7 +38,19 @@ function readConfig() {
   // A scoped token (read:jira-work) only works through the API gateway, addressed by cloud id.
   const apiBase = c.cloudId ? `https://api.atlassian.com/ex/jira/${c.cloudId}` : site;
   const auth = `Basic ${Buffer.from(`${c.email}:${c.token}`).toString("base64")}`;
-  return { site, apiBase, auth, team, pointsField: team.storyPointsField ?? "customfield_10016" };
+  const github =
+    team.github && typeof team.github.owner === "string" && Array.isArray(team.github.repos)
+      ? team.github
+      : null;
+  return {
+    site,
+    apiBase,
+    auth,
+    team,
+    github,
+    project: c.project,
+    pointsField: team.storyPointsField ?? "customfield_10016",
+  };
 }
 
 async function jira(config, path, body) {
@@ -117,6 +132,35 @@ async function sprintIssues(config, sprintId) {
       assignee: person(i.fields.assignee),
     })),
   };
+}
+
+// PRs updated since a little before the sprint began cover the sprint's work.
+const PR_LOOKBACK_MS = 21 * 86_400_000;
+
+// Answered separately from the tickets, since GitHub's search takes far longer than Jira.
+async function sprintPullRequests(config, sprintId) {
+  if (!config.github) throw new Error("No GitHub repos in team.json");
+  const sprint = await jira(config, `/rest/agile/1.0/sprint/${Number(sprintId)}`);
+  const start = sprint.startDate ? Date.parse(sprint.startDate) : Date.now();
+  const since = new Date(Math.min(start, Date.now()) - PR_LOOKBACK_MS);
+  const byKey = await pullRequestsByKey(config.github, config.project, since);
+  const slim = {};
+  for (const [key, prs] of Object.entries(byKey)) {
+    slim[key] = prs.map(({ repo, number, state, url }) => ({ repo, number, state, url }));
+  }
+  return { sprintId: Number(sprintId), byKey: slim };
+}
+
+async function issuePullRequests(config, key) {
+  if (!config.github) return { pullRequests: [], error: "No GitHub repos in team.json" };
+  try {
+    return {
+      pullRequests: await pullRequestsForKey(config.github, config.project, key),
+      error: null,
+    };
+  } catch (error) {
+    return { pullRequests: [], error: String(error?.message ?? error) };
+  }
 }
 
 // Atlassian Document Format to a flat list of text blocks the sidebar renders as plain text.
@@ -205,7 +249,10 @@ async function issueDetails(config, key) {
     "comment",
     config.pointsField,
   ].join(",");
-  const i = await jira(config, `/rest/api/3/issue/${key}?fields=${fields}`);
+  const [i, prs] = await Promise.all([
+    jira(config, `/rest/api/3/issue/${key}?fields=${fields}`),
+    issuePullRequests(config, key),
+  ]);
   const f = i.fields;
   const linked = (other) => ({
     key: other.key,
@@ -235,6 +282,8 @@ async function issueDetails(config, key) {
         : { relation: l.type?.inward ?? "relates to", ...linked(l.inwardIssue) },
     ),
     subtasks: (f.subtasks ?? []).map(linked),
+    pullRequests: prs.pullRequests,
+    pullRequestsError: prs.error,
     comments: (f.comment?.comments ?? []).slice(-15).map((c) => ({
       id: c.id,
       author: c.author?.displayName ?? "Someone",
@@ -254,17 +303,29 @@ function allowedOrigin(origin) {
 }
 
 const cache = new Map();
-async function cached(key, refresh, load) {
+const PRS_CACHE_MS = 5 * 60_000;
+const inFlight = new Map();
+async function cached(key, refresh, load, ttl = CACHE_MS) {
   const hit = cache.get(key);
-  if (!refresh && hit && Date.now() - hit.at < CACHE_MS) return hit.body;
-  const body = await load();
-  cache.set(key, { at: Date.now(), body });
-  return body;
+  if (!refresh && hit && Date.now() - hit.at < ttl) return hit.body;
+  // Concurrent asks for the same slow answer share one request.
+  if (inFlight.has(key)) return inFlight.get(key);
+  const pending = load()
+    .then((body) => {
+      cache.set(key, { at: Date.now(), body });
+      return body;
+    })
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, pending);
+  return pending;
 }
 
 async function route(url) {
   const refresh = url.searchParams.get("refresh") === "1";
   const config = readConfig();
+  if (url.pathname === "/config") {
+    return { sprintRoomUrl: config.team.sprintRoomUrl ?? null };
+  }
   if (url.pathname === "/sprints") {
     return cached("sprints", refresh, () => listSprints(config));
   }
@@ -272,6 +333,11 @@ async function route(url) {
     const id = url.searchParams.get("id");
     if (!id || !/^\d+$/.test(id)) throw new Error("Missing sprint id");
     return cached(`sprint:${id}`, refresh, () => sprintIssues(config, id));
+  }
+  if (url.pathname === "/sprint-prs") {
+    const id = url.searchParams.get("id");
+    if (!id || !/^\d+$/.test(id)) throw new Error("Missing sprint id");
+    return cached(`sprint-prs:${id}`, refresh, () => sprintPullRequests(config, id), PRS_CACHE_MS);
   }
   if (url.pathname === "/issue") {
     const key = url.searchParams.get("key") ?? "";
