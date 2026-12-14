@@ -17,7 +17,8 @@ import { Sheet, SheetDescription, SheetPopup, SheetTitle } from "~/components/ui
 import { PULL_REQUEST_STATE_PRESENTATION } from "~/components/pullRequest/pullRequestIcons";
 import { m } from "~/i18n/messages";
 
-import { openWebLinkInApp } from "./sprintRoom";
+import type { RepoRef } from "./repoProjects";
+import { openWebLinkInApp, useSprintConfig } from "./sprintRoom";
 
 import {
   errorMessage,
@@ -179,6 +180,54 @@ function DependencyRow({
         </span>
       </span>
     </button>
+  );
+}
+
+const LAST_REPO_KEY = "custom:sprint-last-repo";
+
+/**
+ * One button per team repo. The repo of the ticket's most recent PR is the primary one; with
+ * no PRs, the repo last picked here is.
+ */
+function StartThreadButtons({
+  issue,
+  repos,
+  onStart,
+}: {
+  readonly issue: IssueDetails;
+  readonly repos: { readonly owner: string; readonly repos: ReadonlyArray<string> } | null;
+  readonly onStart: (repo: RepoRef | null) => void;
+}) {
+  if (repos === null || repos.repos.length === 0) {
+    return (
+      <Button size="sm" onClick={() => onStart(null)}>
+        <MessageSquarePlusIcon />
+        Start thread
+      </Button>
+    );
+  }
+  const fromPrs = issue.pullRequests.find((pr) => repos.repos.includes(pr.repo))?.repo;
+  const lastPicked = localStorage.getItem(LAST_REPO_KEY);
+  const suggested =
+    fromPrs ?? (lastPicked && repos.repos.includes(lastPicked) ? lastPicked : repos.repos[0]);
+  return (
+    <>
+      {repos.repos.map((repo) => (
+        <Button
+          key={repo}
+          size="sm"
+          variant={repo === suggested ? "default" : "outline"}
+          aria-label={`Start a thread for ${issue.key} in ${repo}${repo === fromPrs ? ", where its pull requests are" : ""}`}
+          onClick={() => {
+            localStorage.setItem(LAST_REPO_KEY, repo);
+            onStart({ owner: repos.owner, repo });
+          }}
+        >
+          <MessageSquarePlusIcon />
+          Thread in {repo}
+        </Button>
+      ))}
+    </>
   );
 }
 
@@ -646,7 +695,7 @@ export function SprintTicketSheet({
   readonly issueKey: string | null;
   readonly onOpenIssue: (key: string) => void;
   readonly onClose: () => void;
-  readonly onStartThread: (prompt: string) => void;
+  readonly onStartThread: (prompt: string, repo: RepoRef | null) => void;
   /** The sprint's delivery groups, to place this ticket in its Product Delivery or epic. */
   readonly deliveries: ReadonlyArray<DeliveryGroup>;
   /** Called after a Jira write here, so the sprint list can reload. */
@@ -654,6 +703,7 @@ export function SprintTicketSheet({
 }) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [refreshTick, setRefreshTick] = useState(0);
+  const config = useSprintConfig();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the ticket from the local Jira helper
   useEffect(() => {
@@ -719,15 +769,13 @@ export function SprintTicketSheet({
             <SheetDescription className="sr-only">Jira ticket details</SheetDescription>
             {issue ? (
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  onClick={() =>
-                    onStartThread(`${issue.key}: ${issue.summary}\n\n${issue.url}\n\n`)
+                <StartThreadButtons
+                  issue={issue}
+                  repos={config?.github ?? null}
+                  onStart={(repo) =>
+                    onStartThread(`${issue.key}: ${issue.summary}\n\n${issue.url}\n\n`, repo)
                   }
-                >
-                  <MessageSquarePlusIcon />
-                  Start thread
-                </Button>
+                />
                 <Button
                   size="sm"
                   variant="outline"

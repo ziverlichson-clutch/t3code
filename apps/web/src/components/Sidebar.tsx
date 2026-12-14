@@ -146,6 +146,8 @@ import { registerAdvanceToNextThread } from "../advanceToNextThread";
 import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
 import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
 import { SidebarSprintSection } from "~/custom/SidebarSprintSection";
+import { findProjectForRepo } from "~/custom/repoProjects";
+import { readProjects } from "~/state/entities";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -4284,13 +4286,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         </SidebarGroup>
       </SidebarContent>
       <SidebarSprintSection
-        onStartThread={(prompt) => {
-          const projectRef = resolveThreadActionProjectRef({
-            activeDraftThread: newThreadContext.activeDraftThread,
-            activeThread: newThreadContext.activeThread ?? undefined,
-            defaultProjectRef: newThreadContext.defaultProjectRef,
-            handleNewThread,
-          });
+        onStartThread={(prompt, repo) => {
+          // A ticket's thread goes to the repo's project (nitro, vinyl); the current one otherwise.
+          const repoProject = repo ? findProjectForRepo(readProjects(), repo) : null;
+          if (repo && !repoProject) {
+            toastManager.add({
+              type: "error",
+              title: gt`No project for ${{ repo: `${repo.owner}/${repo.repo}` }}`,
+              description: gt`Add the repo as a project in T3 Code, then try again.`,
+            });
+            return;
+          }
+          const projectRef = repoProject
+            ? scopeProjectRef(repoProject.environmentId, repoProject.id)
+            : resolveThreadActionProjectRef({
+                activeDraftThread: newThreadContext.activeDraftThread,
+                activeThread: newThreadContext.activeThread ?? undefined,
+                defaultProjectRef: newThreadContext.defaultProjectRef,
+                handleNewThread,
+              });
           if (!projectRef) {
             openCommandPalette({ open: "new-thread-in" });
             return;

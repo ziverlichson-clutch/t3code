@@ -285,10 +285,13 @@ export const transitionIssue = (input: {
   readonly transitionId: string;
 }) => post("/transition", input);
 
-export const fetchSprintRoomUrl = () =>
-  get<{ readonly sprintRoomUrl: string | null }>("/config", false).then(
-    (config) => config.sprintRoomUrl,
-  );
+export interface SprintConfig {
+  readonly sprintRoomUrl: string | null;
+  /** The team's GitHub repos; each should match a T3 project to start threads in. */
+  readonly github: { readonly owner: string; readonly repos: ReadonlyArray<string> } | null;
+}
+
+export const fetchSprintConfig = () => get<SprintConfig>("/config", false);
 
 export const fetchIssue = (key: string, refresh: boolean) =>
   get<IssueDetails>(`/issue?key=${encodeURIComponent(key)}`, refresh);

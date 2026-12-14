@@ -38,6 +38,7 @@ import {
   type SprintList,
   STATUS_DOT,
 } from "./sprintApi";
+import type { RepoRef } from "./repoProjects";
 import { SprintDigestSheet } from "./SprintDigestSheet";
 import { SprintTicketSheet } from "./SprintTicketSheet";
 
@@ -223,7 +224,8 @@ export function SidebarSprintSection({
   onStartThread,
 }: {
   /** Starts a thread in the current project; the prompt names the ticket. */
-  readonly onStartThread: (prompt: string) => void;
+  /** Starts a thread for a ticket, in the repo's project when one is given. */
+  readonly onStartThread: (prompt: string, repo: RepoRef | null) => void;
 }) {
   const [sprints, setSprints] = useState<Load<SprintList>>({ kind: "loading" });
   const [sprintId, setSprintId] = useState<number | null>(null);
@@ -764,9 +766,9 @@ export function SidebarSprintSection({
         issueKey={selectedKey}
         onOpenIssue={setSelectedKey}
         onClose={() => setSelectedKey(null)}
-        onStartThread={(prompt) => {
+        onStartThread={(prompt, repo) => {
           setSelectedKey(null);
-          onStartThread(prompt);
+          onStartThread(prompt, repo);
         }}
         deliveries={deliveries}
         onJiraChanged={() => setRefreshTick((n) => n + 1)}

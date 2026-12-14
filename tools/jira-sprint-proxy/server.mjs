@@ -477,7 +477,10 @@ async function route(url) {
     return listTransitions(jira, config, url.searchParams.get("key") ?? "");
   }
   if (url.pathname === "/config") {
-    return { sprintRoomUrl: config.team.sprintRoomUrl ?? null };
+    return {
+      sprintRoomUrl: config.team.sprintRoomUrl ?? null,
+      github: config.github ? { owner: config.github.owner, repos: config.github.repos } : null,
+    };
   }
   if (url.pathname === "/sprints") {
     return cached("sprints", refresh, () => listSprints(config));

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { fetchSprintRoomUrl } from "./sprintApi";
+import { fetchSprintConfig, type SprintConfig } from "./sprintApi";
 
 /**
  * Custom frontend: the sidebar's Sprint Room button opens the dashboard in T3's in-app browser,
@@ -28,15 +28,15 @@ export function openWebLinkInApp(url: string): void {
   for (const listener of listeners) listener(url);
 }
 
-/** The Sprint Room address from the Jira helper's local config, or null until it answers. */
-export function useSprintRoomUrl(): string | null {
-  const [url, setUrl] = useState<string | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the address from the local Jira helper once
+/** The Jira helper's local config (Sprint Room address, GitHub repos), or null until it answers. */
+export function useSprintConfig(): SprintConfig | null {
+  const [config, setConfig] = useState<SprintConfig | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the local Jira helper's config once
   useEffect(() => {
     let cancelled = false;
-    fetchSprintRoomUrl().then(
+    fetchSprintConfig().then(
       (value) => {
-        if (!cancelled) setUrl(value);
+        if (!cancelled) setConfig(value);
       },
       // No helper means no button; the sprint section explains the helper itself.
       () => undefined,
@@ -45,5 +45,10 @@ export function useSprintRoomUrl(): string | null {
       cancelled = true;
     };
   }, []);
-  return url;
+  return config;
+}
+
+/** The Sprint Room address from the Jira helper's local config, or null until it answers. */
+export function useSprintRoomUrl(): string | null {
+  return useSprintConfig()?.sprintRoomUrl ?? null;
 }
