@@ -22,6 +22,27 @@ export interface SprintList {
   readonly sprints: ReadonlyArray<Sprint>;
 }
 
+export interface DependencyRef {
+  readonly relation: string;
+  readonly key: string;
+  readonly summary: string;
+  readonly status: string;
+  readonly statusCategory: string;
+  readonly team: string | null;
+  readonly otherTeam: boolean;
+  readonly assignee: string | null;
+}
+
+export interface Blocking {
+  /** blocked: an open "is blocked by" ticket or a blocked status; waiting: likely on another team. */
+  readonly level: "blocked" | "waiting" | null;
+  /** True when the block comes from outside the team (or a dependency status). */
+  readonly external: boolean;
+  readonly blockers: ReadonlyArray<DependencyRef>;
+  readonly waitingOn: ReadonlyArray<DependencyRef>;
+  readonly notes: ReadonlyArray<string>;
+}
+
 export interface SprintIssue {
   readonly key: string;
   readonly summary: string;
@@ -31,6 +52,7 @@ export interface SprintIssue {
   readonly priority: string | null;
   readonly points: number | null;
   readonly assignee: Person | null;
+  readonly blocking: Blocking;
 }
 
 export type PullRequestState = "open" | "draft" | "merged" | "closed";
@@ -80,7 +102,14 @@ export interface IssueDetails {
   readonly created: string | null;
   readonly updated: string | null;
   readonly description: ReadonlyArray<TextBlock>;
-  readonly links: ReadonlyArray<LinkedIssue & { readonly relation: string }>;
+  readonly links: ReadonlyArray<
+    LinkedIssue & { readonly relation: string; readonly team: string | null }
+  >;
+  readonly blocking: Blocking;
+  readonly epicOtherTeams: ReadonlyArray<{
+    readonly team: string;
+    readonly issues: ReadonlyArray<LinkedIssue & { readonly assignee: string | null }>;
+  }>;
   readonly subtasks: ReadonlyArray<LinkedIssue>;
   readonly pullRequests: ReadonlyArray<PullRequest>;
   readonly pullRequestsError: string | null;

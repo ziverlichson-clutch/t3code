@@ -8,6 +8,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { blockingFor, fetchLinkedIssues, TEAM_FIELD } from "./blocking.mjs";
 import { pullRequestsByKey, pullRequestsForKey } from "./github.mjs";
 
 const PORT = Number(process.env.T3_SPRINT_PORT ?? 47621);
@@ -49,6 +50,8 @@ function readConfig() {
     team,
     github,
     project: c.project,
+    // Jira's Team field values that count as us, e.g. "FullStack Team", "FullStack -> F1 (Ziv)".
+    ownTeam: new RegExp(team.teamFieldPattern ?? "fullstack", "i"),
     pointsField: team.storyPointsField ?? "customfield_10016",
   };
 }
@@ -106,7 +109,15 @@ function person(user) {
 async function sprintIssues(config, sprintId) {
   const members = config.team.members.map((id) => `"${id}"`).join(",");
   const jql = `sprint = ${Number(sprintId)} AND assignee in (${members}) ORDER BY Rank ASC`;
-  const fields = ["summary", "status", "issuetype", "priority", "assignee", config.pointsField];
+  const fields = [
+    "summary",
+    "status",
+    "issuetype",
+    "priority",
+    "assignee",
+    "issuelinks",
+    config.pointsField,
+  ];
   const issues = [];
   let nextPageToken;
   do {
@@ -119,6 +130,8 @@ async function sprintIssues(config, sprintId) {
     issues.push(...(page.issues ?? []));
     nextPageToken = page.isLast ? undefined : page.nextPageToken;
   } while (nextPageToken && issues.length < 1000);
+  const open = issues.filter((i) => i.fields.status?.statusCategory?.key !== "done");
+  const linkedByKey = await fetchLinkedIssues(jira, config, open);
   return {
     sprintId: Number(sprintId),
     issues: issues.map((i) => ({
@@ -130,6 +143,7 @@ async function sprintIssues(config, sprintId) {
       priority: i.fields.priority?.name ?? null,
       points: i.fields[config.pointsField] ?? null,
       assignee: person(i.fields.assignee),
+      blocking: blockingFor(i, linkedByKey, config.ownTeam),
     })),
   };
 }
@@ -254,6 +268,11 @@ async function issueDetails(config, key) {
     issuePullRequests(config, key),
   ]);
   const f = i.fields;
+  const [linkedByKey, epicOtherTeams] = await Promise.all([
+    fetchLinkedIssues(jira, config, [i]),
+    otherTeamsInEpic(config, f.parent?.key, i.key),
+  ]);
+  const linkedTeam = (key) => linkedByKey[key]?.fields?.[TEAM_FIELD]?.name ?? null;
   const linked = (other) => ({
     key: other.key,
     summary: other.fields?.summary ?? "",
@@ -276,11 +295,13 @@ async function issueDetails(config, key) {
     created: f.created ?? null,
     updated: f.updated ?? null,
     description: adfBlockList(f.description),
-    links: (f.issuelinks ?? []).map((l) =>
-      l.outwardIssue
-        ? { relation: l.type?.outward ?? "relates to", ...linked(l.outwardIssue) }
-        : { relation: l.type?.inward ?? "relates to", ...linked(l.inwardIssue) },
-    ),
+    links: (f.issuelinks ?? []).map((l) => {
+      const other = l.outwardIssue ?? l.inwardIssue;
+      const relation = (l.outwardIssue ? l.type?.outward : l.type?.inward) ?? "relates to";
+      return { relation, team: linkedTeam(other.key), ...linked(other) };
+    }),
+    blocking: blockingFor(i, linkedByKey, config.ownTeam),
+    epicOtherTeams,
     subtasks: (f.subtasks ?? []).map(linked),
     pullRequests: prs.pullRequests,
     pullRequestsError: prs.error,
@@ -291,6 +312,32 @@ async function issueDetails(config, key) {
       body: adfBlockList(c.body),
     })),
   };
+}
+
+// Other teams' unfinished tickets under the same epic: the work this ticket most likely meets.
+async function otherTeamsInEpic(config, epicKey, selfKey) {
+  if (!epicKey) return [];
+  const page = await jira(config, "/rest/api/3/search/jql", {
+    jql: `parent = ${epicKey} AND statusCategory != Done AND key != ${selfKey} ORDER BY Rank ASC`,
+    fields: ["summary", "status", "assignee", TEAM_FIELD],
+    maxResults: 100,
+  });
+  const byTeam = new Map();
+  for (const issue of page.issues ?? []) {
+    const team = issue.fields[TEAM_FIELD]?.name ?? null;
+    if (team !== null && config.ownTeam.test(team)) continue;
+    const name = team ?? "No team";
+    const list = byTeam.get(name) ?? [];
+    list.push({
+      key: issue.key,
+      summary: issue.fields.summary ?? "",
+      status: issue.fields.status?.name ?? "",
+      statusCategory: issue.fields.status?.statusCategory?.key ?? "new",
+      assignee: issue.fields.assignee?.displayName ?? null,
+    });
+    byTeam.set(name, list);
+  }
+  return [...byTeam.entries()].map(([team, issues]) => ({ team, issues }));
 }
 
 // Desktop strips Origin from outbound requests; browsers always send it cross-origin, so a

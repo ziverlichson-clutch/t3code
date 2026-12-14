@@ -1,7 +1,13 @@
 // Personal fork, English only.
 /* oxlint-disable t3code/no-untranslated-copy */
 /** Custom frontend: a right-hand sheet with one Jira ticket's details. */
-import { ExternalLinkIcon, MessageSquarePlusIcon, RefreshCwIcon } from "lucide-react";
+import {
+  BanIcon,
+  ExternalLinkIcon,
+  HourglassIcon,
+  MessageSquarePlusIcon,
+  RefreshCwIcon,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { cn } from "~/lib/utils";
@@ -15,6 +21,7 @@ import { openWebLinkInApp } from "./sprintRoom";
 import {
   errorMessage,
   fetchIssue,
+  type DependencyRef,
   type IssueDetails,
   type LinkedIssue,
   type PullRequest,
@@ -135,6 +142,135 @@ function PullRequestRow({
         </span>
       </span>
     </button>
+  );
+}
+
+function DependencyRow({
+  dep,
+  onOpen,
+}: {
+  readonly dep: DependencyRef;
+  readonly onOpen: (key: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(dep.key)}
+      className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted"
+    >
+      <span
+        className={cn(
+          "mt-1.5 size-1.5 shrink-0 rounded-full",
+          STATUS_DOT[dep.statusCategory] ?? STATUS_DOT.new,
+        )}
+      />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">
+          <span className="font-mono text-muted-foreground text-xs">{dep.key}</span> {dep.summary}
+        </span>
+        <span className="truncate text-muted-foreground text-xs">
+          {[dep.team ?? "No team", dep.status, dep.assignee ?? "Unassigned"].join(" · ")}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+/** Blockers, likely cross-team waits, Jira hygiene notes, and other teams' work in the epic. */
+function Dependencies({
+  issue,
+  onOpen,
+}: {
+  readonly issue: IssueDetails;
+  readonly onOpen: (key: string) => void;
+}) {
+  const { blocking, epicOtherTeams } = issue;
+  if (blocking.level === null && blocking.notes.length === 0 && epicOtherTeams.length === 0) {
+    return null;
+  }
+  const headline =
+    blocking.level === "blocked" && blocking.external
+      ? {
+          Icon: BanIcon,
+          tone: "border-destructive/40 bg-destructive/5",
+          text: "Blocked by another team",
+        }
+      : blocking.level === "blocked"
+        ? {
+            Icon: BanIcon,
+            tone: "border-border bg-muted/40",
+            text: "Blocked by a teammate's ticket",
+          }
+        : blocking.level === "waiting"
+          ? {
+              Icon: HourglassIcon,
+              tone: "border-warning/40 bg-warning/5",
+              text: "Likely waiting on another team",
+            }
+          : null;
+  const otherTeamCount = epicOtherTeams.reduce((n, t) => n + t.issues.length, 0);
+  return (
+    <Section title="Dependencies">
+      {headline ? (
+        <div className={cn("flex flex-col gap-1 rounded-lg border p-3", headline.tone)}>
+          <p className="flex items-center gap-2 font-medium text-sm">
+            <headline.Icon className="size-4 shrink-0" aria-hidden />
+            {headline.text}
+          </p>
+          {blocking.notes.map((note) => (
+            <p key={note} className="text-muted-foreground text-xs">
+              {note}
+            </p>
+          ))}
+        </div>
+      ) : blocking.notes.length > 0 ? (
+        blocking.notes.map((note) => (
+          <p key={note} className="text-muted-foreground text-xs">
+            {note}
+          </p>
+        ))
+      ) : null}
+      {blocking.blockers.length > 0 ? (
+        <div className="-mx-2 flex flex-col">
+          <p className="px-2 text-muted-foreground text-xs">Is blocked by</p>
+          {blocking.blockers.map((dep) => (
+            <DependencyRow key={dep.key} dep={dep} onOpen={onOpen} />
+          ))}
+        </div>
+      ) : null}
+      {blocking.waitingOn.length > 0 ? (
+        <div className="-mx-2 flex flex-col">
+          <p className="px-2 text-muted-foreground text-xs">Related open work in other teams</p>
+          {blocking.waitingOn.map((dep) => (
+            <DependencyRow key={dep.key} dep={dep} onOpen={onOpen} />
+          ))}
+        </div>
+      ) : null}
+      {otherTeamCount > 0 ? (
+        <details className="group -mx-2">
+          <summary className="cursor-pointer list-none rounded-md px-2 py-1 text-muted-foreground text-xs hover:bg-muted">
+            Other teams in this epic:{" "}
+            {epicOtherTeams.map((t) => `${t.team} (${t.issues.length})`).join(", ")}
+          </summary>
+          <div className="flex flex-col">
+            {epicOtherTeams.flatMap((t) =>
+              t.issues.slice(0, 8).map((other) => (
+                <DependencyRow
+                  key={other.key}
+                  dep={{
+                    ...other,
+                    relation: "same epic",
+                    team: t.team,
+                    otherTeam: true,
+                  }}
+                  onOpen={onOpen}
+                />
+              )),
+            )}
+          </div>
+        </details>
+      ) : null}
+    </Section>
   );
 }
 
@@ -294,6 +430,7 @@ export function SprintTicketSheet({
                   </div>
                 ) : null}
               </dl>
+              <Dependencies issue={issue} onOpen={onOpenIssue} />
               <Section title="Description">
                 <Blocks blocks={issue.description} />
               </Section>

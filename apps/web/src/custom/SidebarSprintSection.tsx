@@ -8,8 +8,11 @@
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
+  BanIcon,
   EyeIcon,
   EyeOffIcon,
+  HourglassIcon,
+  ListFilterIcon,
   RefreshCwIcon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -35,6 +38,7 @@ const POLL_MS = 5 * 60_000;
 const COLLAPSED_KEY = "custom:sprint-section-collapsed";
 const OPEN_GROUPS_KEY = "custom:sprint-open-groups";
 const SHOW_DONE_KEY = "custom:sprint-show-done";
+const BLOCKED_ONLY_KEY = "custom:sprint-blocked-only";
 const UNASSIGNED = "unassigned";
 
 type Load<T> =
@@ -78,6 +82,46 @@ function groupByAssignee(issues: ReadonlyArray<SprintIssue>, me: string): Readon
     .toSorted((a, b) => (a.id === me ? -1 : b.id === me ? 1 : a.name.localeCompare(b.name)));
 }
 
+/** How a ticket's blocking shows in the list, or null for an ordinary status dot. */
+function blockMarker(blocking: SprintIssue["blocking"]) {
+  if (blocking.level === "blocked" && blocking.external) {
+    return { Icon: BanIcon, className: "text-destructive", label: "blocked by another team" };
+  }
+  if (blocking.level === "blocked") {
+    return {
+      Icon: BanIcon,
+      className: "text-sidebar-muted-foreground",
+      label: "blocked by a teammate's ticket",
+    };
+  }
+  if (blocking.level === "waiting") {
+    return {
+      Icon: HourglassIcon,
+      className: "text-warning",
+      label: "likely waiting on another team",
+    };
+  }
+  return null;
+}
+
+function StatusMarker({ issue }: { readonly issue: SprintIssue }) {
+  const marker = blockMarker(issue.blocking);
+  if (marker === null) {
+    return (
+      <span className="flex size-3 shrink-0 items-center justify-center">
+        <span
+          className={cn(
+            "size-1.5 rounded-full",
+            STATUS_DOT[issue.statusCategory] ?? STATUS_DOT.new,
+          )}
+        />
+      </span>
+    );
+  }
+  const Icon = marker.Icon;
+  return <Icon className={cn("size-3 shrink-0", marker.className)} aria-hidden />;
+}
+
 function PullRequestBadge({ prs }: { readonly prs: ReadonlyArray<PullRequestRef> }) {
   const state = leadingPullRequestState(prs);
   if (state === null) return null;
@@ -114,6 +158,9 @@ export function SidebarSprintSection({
   } | null>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSED_KEY) === "1");
   const [showDone, setShowDone] = useState(() => localStorage.getItem(SHOW_DONE_KEY) === "1");
+  const [blockedOnly, setBlockedOnly] = useState(
+    () => localStorage.getItem(BLOCKED_ONLY_KEY) === "1",
+  );
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string> | null>(readStoredGroups);
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -197,6 +244,11 @@ export function SidebarSprintSection({
     setCollapsed(next);
     localStorage.setItem(COLLAPSED_KEY, next ? "1" : "0");
   };
+  const toggleBlockedOnly = () => {
+    const next = !blockedOnly;
+    setBlockedOnly(next);
+    localStorage.setItem(BLOCKED_ONLY_KEY, next ? "1" : "0");
+  };
   const toggleShowDone = () => {
     const next = !showDone;
     setShowDone(next);
@@ -242,6 +294,18 @@ export function SidebarSprintSection({
           {issues.kind === "ready" ? (
             <span className="tabular-nums opacity-70">{openTotal} open</span>
           ) : null}
+        </button>
+        <button
+          type="button"
+          onClick={toggleBlockedOnly}
+          className={cn(
+            iconButton,
+            blockedOnly && "bg-sidebar-row-selected text-sidebar-foreground",
+          )}
+          aria-label={blockedOnly ? "Show all tickets" : "Show only blocked and waiting tickets"}
+          aria-pressed={blockedOnly}
+        >
+          <ListFilterIcon className="size-3" aria-hidden />
         </button>
         <button
           type="button"
@@ -317,10 +381,20 @@ export function SidebarSprintSection({
               </p>
             ) : (
               groups.map((group) => {
-                const visible = showDone
-                  ? group.issues
-                  : group.issues.filter((i) => i.statusCategory !== "done");
-                const open = isGroupOpen(group.id);
+                const visible = group.issues.filter(
+                  (i) =>
+                    (showDone || i.statusCategory !== "done") &&
+                    (!blockedOnly || i.blocking.level !== null),
+                );
+                // The blocked-only view hides people with nothing blocked and opens the rest.
+                if (blockedOnly && visible.length === 0) return null;
+                const open = blockedOnly || isGroupOpen(group.id);
+                const blockedCount = group.issues.filter(
+                  (i) => i.blocking.level === "blocked" && i.blocking.external,
+                ).length;
+                const waitingCount = group.issues.filter(
+                  (i) => i.blocking.level === "waiting",
+                ).length;
                 return (
                   <div key={group.id}>
                     <button
@@ -340,6 +414,24 @@ export function SidebarSprintSection({
                         {group.name}
                         {group.id === me ? " (you)" : ""}
                       </span>
+                      {blockedCount > 0 ? (
+                        <span
+                          className="flex shrink-0 items-center gap-0.5 tabular-nums text-destructive"
+                          aria-label={`${blockedCount} blocked by another team`}
+                        >
+                          <BanIcon className="size-3" aria-hidden />
+                          {blockedCount}
+                        </span>
+                      ) : null}
+                      {waitingCount > 0 ? (
+                        <span
+                          className="flex shrink-0 items-center gap-0.5 tabular-nums text-warning"
+                          aria-label={`${waitingCount} likely waiting on another team`}
+                        >
+                          <HourglassIcon className="size-3" aria-hidden />
+                          {waitingCount}
+                        </span>
+                      ) : null}
                       <span className="shrink-0 tabular-nums text-sidebar-muted-foreground">
                         {group.openCount}
                         <span className="opacity-60">/{group.issues.length}</span>
@@ -361,15 +453,14 @@ export function SidebarSprintSection({
                                   selectedKey === issue.key && "bg-sidebar-row-selected",
                                   issue.statusCategory === "done" && "opacity-60",
                                 )}
-                                aria-label={`${issue.key}: ${issue.summary} (${issue.status})`}
+                                aria-label={`${issue.key}: ${issue.summary} (${issue.status}${
+                                  blockMarker(issue.blocking)
+                                    ? `, ${blockMarker(issue.blocking)!.label}`
+                                    : ""
+                                })`}
                                 onClick={() => setSelectedKey(issue.key)}
                               >
-                                <span
-                                  className={cn(
-                                    "size-1.5 shrink-0 rounded-full",
-                                    STATUS_DOT[issue.statusCategory] ?? STATUS_DOT.new,
-                                  )}
-                                />
+                                <StatusMarker issue={issue} />
                                 <span className="shrink-0 font-mono text-2xs text-sidebar-muted-foreground">
                                   {issue.key}
                                 </span>
