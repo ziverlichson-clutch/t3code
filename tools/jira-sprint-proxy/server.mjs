@@ -1,28 +1,249 @@
 #!/usr/bin/env node
-// Serves my open Jira sprint tickets to the T3 sidebar; Jira Cloud sends no CORS headers.
-// Binds 127.0.0.1 only. Credentials: ~/.config/t3-sprint/credentials.json (mode 600) with
-// site, email, token, project, and cloudId when the token is scoped (read:jira-work).
+// Serves the team's Jira sprint to the T3 sidebar; Jira Cloud sends no CORS headers.
+// Binds 127.0.0.1 only. Reads ~/.config/t3-sprint/credentials.json (mode 600: site, email,
+// token, project, cloudId for scoped tokens) and team.json (name, boardId, members).
 import * as NodeHttp from "node:http";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 const PORT = Number(process.env.T3_SPRINT_PORT ?? 47621);
-const CREDENTIALS = NodePath.join(NodeOS.homedir(), ".config", "t3-sprint", "credentials.json");
+const CONFIG_DIR = NodePath.join(NodeOS.homedir(), ".config", "t3-sprint");
 const CACHE_MS = 60_000;
+const PAST_SPRINTS = 4;
+const FUTURE_SPRINTS = 2;
 
-function readCredentials() {
-  const mode = NodeFS.statSync(CREDENTIALS).mode & 0o077;
-  if (mode !== 0) throw new Error(`${CREDENTIALS} must not be readable by others (chmod 600)`);
-  const c = JSON.parse(NodeFS.readFileSync(CREDENTIALS, "utf8"));
+function readJson(name, { secret }) {
+  const file = NodePath.join(CONFIG_DIR, name);
+  if (secret && (NodeFS.statSync(file).mode & 0o077) !== 0) {
+    throw new Error(`${file} must not be readable by others (chmod 600)`);
+  }
+  return JSON.parse(NodeFS.readFileSync(file, "utf8"));
+}
+
+function readConfig() {
+  const c = readJson("credentials.json", { secret: true });
   for (const k of ["site", "email", "token", "project"]) {
     if (typeof c[k] !== "string" || c[k] === "")
       throw new Error(`credentials.json is missing ${k}`);
   }
-  return c;
+  const team = readJson("team.json", { secret: false });
+  if (!Array.isArray(team.members) || typeof team.boardId !== "number") {
+    throw new Error("team.json needs boardId and members");
+  }
+  const site = c.site.replace(/\/$/, "");
+  // A scoped token (read:jira-work) only works through the API gateway, addressed by cloud id.
+  const apiBase = c.cloudId ? `https://api.atlassian.com/ex/jira/${c.cloudId}` : site;
+  const auth = `Basic ${Buffer.from(`${c.email}:${c.token}`).toString("base64")}`;
+  return { site, apiBase, auth, team, pointsField: team.storyPointsField ?? "customfield_10016" };
 }
 
-// The desktop app serves the frontend at t3code://app (custom frontends included); dev uses localhost.
+async function jira(config, path, body) {
+  const res = await fetch(`${config.apiBase}${path}`, {
+    method: body ? "POST" : "GET",
+    headers: {
+      Authorization: config.auth,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`Jira answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  return res.json();
+}
+
+function sprintSummary(s) {
+  return {
+    id: s.id,
+    name: s.name,
+    state: s.state,
+    startDate: s.startDate ?? null,
+    endDate: s.endDate ?? null,
+    goal: s.goal || null,
+  };
+}
+
+async function listSprints(config) {
+  const board = `/rest/agile/1.0/board/${config.team.boardId}/sprint`;
+  const open = await jira(config, `${board}?state=active,future&maxResults=50`);
+  // Closed sprints come oldest first, so read the last page.
+  const probe = await jira(config, `${board}?state=closed&maxResults=1`);
+  const startAt = Math.max(0, (probe.total ?? 0) - PAST_SPRINTS);
+  const closed = await jira(
+    config,
+    `${board}?state=closed&startAt=${startAt}&maxResults=${PAST_SPRINTS}`,
+  );
+  const future = open.values.filter((s) => s.state === "future").slice(0, FUTURE_SPRINTS);
+  const active = open.values.filter((s) => s.state === "active");
+  const me = await jira(config, "/rest/api/3/myself");
+  return {
+    site: config.site,
+    me: me.accountId,
+    team: config.team.name ?? "Team",
+    sprints: [...closed.values, ...active, ...future].map(sprintSummary),
+  };
+}
+
+function person(user) {
+  return user ? { id: user.accountId, name: user.displayName } : null;
+}
+
+async function sprintIssues(config, sprintId) {
+  const members = config.team.members.map((id) => `"${id}"`).join(",");
+  const jql = `sprint = ${Number(sprintId)} AND assignee in (${members}) ORDER BY Rank ASC`;
+  const fields = ["summary", "status", "issuetype", "priority", "assignee", config.pointsField];
+  const issues = [];
+  let nextPageToken;
+  do {
+    const page = await jira(config, "/rest/api/3/search/jql", {
+      jql,
+      fields,
+      maxResults: 100,
+      ...(nextPageToken ? { nextPageToken } : {}),
+    });
+    issues.push(...(page.issues ?? []));
+    nextPageToken = page.isLast ? undefined : page.nextPageToken;
+  } while (nextPageToken && issues.length < 1000);
+  return {
+    sprintId: Number(sprintId),
+    issues: issues.map((i) => ({
+      key: i.key,
+      summary: i.fields.summary,
+      status: i.fields.status?.name ?? "",
+      statusCategory: i.fields.status?.statusCategory?.key ?? "new",
+      type: i.fields.issuetype?.name ?? "",
+      priority: i.fields.priority?.name ?? null,
+      points: i.fields[config.pointsField] ?? null,
+      assignee: person(i.fields.assignee),
+    })),
+  };
+}
+
+// Atlassian Document Format to a flat list of text blocks the sidebar renders as plain text.
+function adfText(node) {
+  if (!node) return "";
+  if (node.type === "text") return node.text ?? "";
+  if (node.type === "hardBreak") return "\n";
+  if (node.type === "mention") return node.attrs?.text ?? "@someone";
+  if (node.type === "emoji") return node.attrs?.text ?? node.attrs?.shortName ?? "";
+  if (node.type === "inlineCard" || node.type === "blockCard") return node.attrs?.url ?? "";
+  if (node.type === "date") {
+    return new Date(Number(node.attrs?.timestamp)).toISOString().slice(0, 10);
+  }
+  if (node.type === "status") return `[${node.attrs?.text ?? ""}]`;
+  return (node.content ?? []).map(adfText).join("");
+}
+
+// Each block carries a stable id for React keys.
+function adfBlockList(node) {
+  return adfBlocks(node).map((block, id) => ({ id, ...block }));
+}
+
+function adfBlocks(node, out = [], depth = 0) {
+  if (!node) return out;
+  switch (node.type) {
+    case "doc":
+    case "blockquote":
+    case "panel":
+    case "expand":
+    case "nestedExpand":
+    case "layoutSection":
+    case "layoutColumn":
+      for (const child of node.content ?? []) adfBlocks(child, out, depth);
+      break;
+    case "bulletList":
+    case "orderedList":
+      for (const item of node.content ?? []) {
+        const [first, ...rest] = item.content ?? [];
+        out.push({ kind: "li", depth, text: adfText(first) });
+        for (const child of rest) adfBlocks(child, out, depth + 1);
+      }
+      break;
+    case "taskList":
+      for (const item of node.content ?? []) {
+        const done = item.attrs?.state === "DONE";
+        out.push({ kind: "li", depth, text: `${done ? "☑" : "☐"} ${adfText(item)}` });
+      }
+      break;
+    case "heading":
+      out.push({ kind: "h", depth, text: adfText(node) });
+      break;
+    case "codeBlock":
+      out.push({ kind: "code", depth, text: adfText(node) });
+      break;
+    case "table":
+      for (const row of node.content ?? []) {
+        out.push({ kind: "p", depth, text: (row.content ?? []).map(adfText).join(" | ") });
+      }
+      break;
+    case "rule":
+      break;
+    default: {
+      const text = adfText(node);
+      if (text.trim() !== "") out.push({ kind: "p", depth, text });
+    }
+  }
+  return out;
+}
+
+async function issueDetails(config, key) {
+  if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(key)) throw new Error("Bad issue key");
+  const fields = [
+    "summary",
+    "status",
+    "issuetype",
+    "priority",
+    "assignee",
+    "reporter",
+    "parent",
+    "labels",
+    "created",
+    "updated",
+    "description",
+    "issuelinks",
+    "subtasks",
+    "comment",
+    config.pointsField,
+  ].join(",");
+  const i = await jira(config, `/rest/api/3/issue/${key}?fields=${fields}`);
+  const f = i.fields;
+  const linked = (other) => ({
+    key: other.key,
+    summary: other.fields?.summary ?? "",
+    status: other.fields?.status?.name ?? "",
+    statusCategory: other.fields?.status?.statusCategory?.key ?? "new",
+  });
+  return {
+    key: i.key,
+    url: `${config.site}/browse/${i.key}`,
+    summary: f.summary,
+    status: f.status?.name ?? "",
+    statusCategory: f.status?.statusCategory?.key ?? "new",
+    type: f.issuetype?.name ?? "",
+    priority: f.priority?.name ?? null,
+    points: f[config.pointsField] ?? null,
+    assignee: person(f.assignee),
+    reporter: person(f.reporter),
+    parent: f.parent ? linked(f.parent) : null,
+    labels: f.labels ?? [],
+    created: f.created ?? null,
+    updated: f.updated ?? null,
+    description: adfBlockList(f.description),
+    links: (f.issuelinks ?? []).map((l) =>
+      l.outwardIssue
+        ? { relation: l.type?.outward ?? "relates to", ...linked(l.outwardIssue) }
+        : { relation: l.type?.inward ?? "relates to", ...linked(l.inwardIssue) },
+    ),
+    subtasks: (f.subtasks ?? []).map(linked),
+    comments: (f.comment?.comments ?? []).slice(-15).map((c) => ({
+      id: c.id,
+      author: c.author?.displayName ?? "Someone",
+      created: c.created,
+      body: adfBlockList(c.body),
+    })),
+  };
+}
+
 // Desktop strips Origin from outbound requests; browsers always send it cross-origin, so a
 // missing Origin can only be the desktop app (or a non-browser client, which CORS can't stop).
 function allowedOrigin(origin) {
@@ -32,57 +253,36 @@ function allowedOrigin(origin) {
   return null;
 }
 
-let cache = null;
-async function mySprint() {
-  if (cache && Date.now() - cache.at < CACHE_MS) return cache.body;
-  const c = readCredentials();
-  const jql = `project = "${c.project}" AND sprint in openSprints() AND assignee = currentUser() ORDER BY statusCategory ASC, Rank ASC`;
-  // A scoped token (read:jira-work) only works through the API gateway, addressed by cloud id.
-  const apiBase = c.cloudId
-    ? `https://api.atlassian.com/ex/jira/${c.cloudId}`
-    : c.site.replace(/\/$/, "");
-  const res = await fetch(`${apiBase}/rest/api/3/search/jql`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${c.email}:${c.token}`).toString("base64")}`,
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      jql,
-      maxResults: 50,
-      fields: ["summary", "status", "issuetype", "priority", "customfield_10020"],
-    }),
-  });
-  if (!res.ok) throw new Error(`Jira answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const data = await res.json();
-  const sprint = (data.issues?.[0]?.fields?.customfield_10020 ?? []).find(
-    (s) => s.state === "active",
-  );
-  const body = {
-    site: c.site.replace(/\/$/, ""),
-    sprint: sprint ? { name: sprint.name, endDate: sprint.endDate ?? null } : null,
-    issues: (data.issues ?? []).map((i) => ({
-      key: i.key,
-      summary: i.fields.summary,
-      status: i.fields.status?.name ?? "",
-      statusCategory: i.fields.status?.statusCategory?.key ?? "new",
-      type: i.fields.issuetype?.name ?? "",
-    })),
-  };
-  cache = { at: Date.now(), body };
+const cache = new Map();
+async function cached(key, refresh, load) {
+  const hit = cache.get(key);
+  if (!refresh && hit && Date.now() - hit.at < CACHE_MS) return hit.body;
+  const body = await load();
+  cache.set(key, { at: Date.now(), body });
   return body;
 }
 
+async function route(url) {
+  const refresh = url.searchParams.get("refresh") === "1";
+  const config = readConfig();
+  if (url.pathname === "/sprints") {
+    return cached("sprints", refresh, () => listSprints(config));
+  }
+  if (url.pathname === "/sprint") {
+    const id = url.searchParams.get("id");
+    if (!id || !/^\d+$/.test(id)) throw new Error("Missing sprint id");
+    return cached(`sprint:${id}`, refresh, () => sprintIssues(config, id));
+  }
+  if (url.pathname === "/issue") {
+    const key = url.searchParams.get("key") ?? "";
+    return cached(`issue:${key}`, refresh, () => issueDetails(config, key));
+  }
+  return null;
+}
+
 NodeHttp.createServer(async (req, res) => {
+  console.log(new Date().toISOString(), req.method, req.url, `origin=${req.headers.origin ?? "-"}`);
   const origin = allowedOrigin(req.headers.origin);
-  console.log(
-    new Date().toISOString(),
-    req.method,
-    req.url,
-    `origin=${req.headers.origin ?? "-"}`,
-    `pna=${req.headers["access-control-request-private-network"] ?? "-"}`,
-  );
   if (origin) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
@@ -91,10 +291,10 @@ NodeHttp.createServer(async (req, res) => {
     }
   }
   if (req.method === "OPTIONS") return res.writeHead(origin ? 204 : 403).end();
-  if (req.method !== "GET" || !req.url?.startsWith("/my-sprint")) return res.writeHead(404).end();
-  if (req.url.includes("refresh=1")) cache = null;
+  if (req.method !== "GET") return res.writeHead(405).end();
   try {
-    const body = await mySprint();
+    const body = await route(new URL(req.url ?? "/", "http://127.0.0.1"));
+    if (body === null) return res.writeHead(404).end();
     res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
   } catch (error) {
     res
@@ -102,5 +302,5 @@ NodeHttp.createServer(async (req, res) => {
       .end(JSON.stringify({ error: String(error?.message ?? error) }));
   }
 }).listen(PORT, "127.0.0.1", () => {
-  console.log(`t3-sprint proxy on http://127.0.0.1:${PORT}/my-sprint`);
+  console.log(`t3-sprint proxy on http://127.0.0.1:${PORT}`);
 });
