@@ -23,8 +23,10 @@ function readCredentials() {
 }
 
 // The desktop app serves the frontend at t3code://app (custom frontends included); dev uses localhost.
+// Desktop strips Origin from outbound requests; browsers always send it cross-origin, so a
+// missing Origin can only be the desktop app (or a non-browser client, which CORS can't stop).
 function allowedOrigin(origin) {
-  if (!origin) return null;
+  if (!origin) return "t3code://app";
   if (/^t3code[a-z-]*:\/\/app$/.test(origin)) return origin;
   if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return origin;
   return null;
@@ -74,9 +76,19 @@ async function mySprint() {
 
 NodeHttp.createServer(async (req, res) => {
   const origin = allowedOrigin(req.headers.origin);
+  console.log(
+    new Date().toISOString(),
+    req.method,
+    req.url,
+    `origin=${req.headers.origin ?? "-"}`,
+    `pna=${req.headers["access-control-request-private-network"] ?? "-"}`,
+  );
   if (origin) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
+    if (req.headers["access-control-request-private-network"] === "true") {
+      res.setHeader("Access-Control-Allow-Private-Network", "true");
+    }
   }
   if (req.method === "OPTIONS") return res.writeHead(origin ? 204 : 403).end();
   if (req.method !== "GET" || !req.url?.startsWith("/my-sprint")) return res.writeHead(404).end();
