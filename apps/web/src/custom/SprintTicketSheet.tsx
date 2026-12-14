@@ -191,7 +191,11 @@ export function SprintTicketSheet({
 
   return (
     <Sheet open={issueKey !== null} onOpenChange={(open) => (open ? undefined : onClose())}>
-      <SheetPopup side="right" className="max-w-xl">
+      <SheetPopup
+        side="right"
+        // Starts below T3's top bar (on every platform), so the bar's buttons don't cover the close button.
+        className="mt-(--workspace-topbar-height) h-[calc(100%-var(--workspace-topbar-height))] max-h-[calc(100%-var(--workspace-topbar-height))] max-w-xl"
+      >
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           <div className="flex flex-col gap-3 border-b p-5 pe-12">
             <div className="flex items-center gap-2 text-muted-foreground text-xs">
