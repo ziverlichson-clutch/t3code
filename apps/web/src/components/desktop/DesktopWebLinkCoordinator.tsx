@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { subscribeInAppWebLinkRequests } from "~/custom/sprintRoom";
 import { m } from "~/i18n/messages";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -278,6 +279,13 @@ export function DesktopWebLinkCoordinator() {
       unsubscribe();
     };
   }, [ready, webLinks]);
+
+  // Custom frontend: in-app requests (the Sidebar's Sprint Room button) take the same path.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to in-app web link requests while links can open
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeInAppWebLinkRequests(receiveLink);
+  }, [ready]);
 
   return null;
 }
