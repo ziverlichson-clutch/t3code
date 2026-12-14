@@ -9,6 +9,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { blockingFor, fetchLinkedIssues, TEAM_FIELD } from "./blocking.mjs";
+import { deliveryOf, sprintDeliveries } from "./deliveries.mjs";
+import { buildDigest } from "./digest.mjs";
+import { addBlocker, listTransitions, transitionIssue } from "./writes.mjs";
 import { pullRequestsByKey, pullRequestsForKey } from "./github.mjs";
 
 const PORT = Number(process.env.T3_SPRINT_PORT ?? 47621);
@@ -56,9 +59,9 @@ function readConfig() {
   };
 }
 
-async function jira(config, path, body) {
+async function jira(config, path, body, method = body ? "POST" : "GET") {
   const res = await fetch(`${config.apiBase}${path}`, {
-    method: body ? "POST" : "GET",
+    method,
     headers: {
       Authorization: config.auth,
       Accept: "application/json",
@@ -67,7 +70,9 @@ async function jira(config, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) throw new Error(`Jira answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  return res.json();
+  // Writes such as link and transition answer 201/204 with an empty body.
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
 }
 
 function sprintSummary(s) {
@@ -106,7 +111,7 @@ function person(user) {
   return user ? { id: user.accountId, name: user.displayName } : null;
 }
 
-async function sprintIssues(config, sprintId) {
+async function sprintIssuesRaw(config, sprintId) {
   const members = config.team.members.map((id) => `"${id}"`).join(",");
   const jql = `sprint = ${Number(sprintId)} AND assignee in (${members}) ORDER BY Rank ASC`;
   const fields = [
@@ -116,6 +121,7 @@ async function sprintIssues(config, sprintId) {
     "priority",
     "assignee",
     "issuelinks",
+    "parent",
     config.pointsField,
   ];
   const issues = [];
@@ -130,6 +136,11 @@ async function sprintIssues(config, sprintId) {
     issues.push(...(page.issues ?? []));
     nextPageToken = page.isLast ? undefined : page.nextPageToken;
   } while (nextPageToken && issues.length < 1000);
+  return issues;
+}
+
+async function sprintIssues(config, sprintId) {
+  const issues = await cached(`raw:${sprintId}`, false, () => sprintIssuesRaw(config, sprintId));
   const open = issues.filter((i) => i.fields.status?.statusCategory?.key !== "done");
   const linkedByKey = await fetchLinkedIssues(jira, config, open);
   return {
@@ -144,6 +155,7 @@ async function sprintIssues(config, sprintId) {
       points: i.fields[config.pointsField] ?? null,
       assignee: person(i.fields.assignee),
       blocking: blockingFor(i, linkedByKey, config.ownTeam),
+      delivery: deliveryOf(i),
     })),
   };
 }
@@ -367,9 +379,58 @@ async function cached(key, refresh, load, ttl = CACHE_MS) {
   return pending;
 }
 
+function sprintParam(url) {
+  const id = url.searchParams.get("id");
+  if (!id || !/^\d+$/.test(id)) throw new Error("Missing sprint id");
+  return id;
+}
+
+// After a write, everything derived from Jira may be stale.
+function forgetJira() {
+  for (const key of cache.keys()) if (!key.startsWith("sprint-prs:")) cache.delete(key);
+}
+
+async function postRoute(url, body) {
+  const config = readConfig();
+  if (url.pathname === "/add-blocker") {
+    const result = await addBlocker(jira, config, body);
+    forgetJira();
+    return result;
+  }
+  if (url.pathname === "/transition") {
+    const result = await transitionIssue(jira, config, body);
+    forgetJira();
+    return result;
+  }
+  return null;
+}
+
 async function route(url) {
   const refresh = url.searchParams.get("refresh") === "1";
   const config = readConfig();
+  if (url.pathname === "/sprint-deliveries") {
+    const id = sprintParam(url);
+    return cached(
+      `deliveries:${id}`,
+      refresh,
+      async () =>
+        sprintDeliveries(
+          jira,
+          config,
+          await cached(`raw:${id}`, false, () => sprintIssuesRaw(config, id)),
+        ),
+      PRS_CACHE_MS,
+    );
+  }
+  if (url.pathname === "/digest") {
+    const id = sprintParam(url);
+    return cached(`digest:${id}`, refresh, async () =>
+      buildDigest(jira, config, await sprintIssues(config, id)),
+    );
+  }
+  if (url.pathname === "/transitions") {
+    return listTransitions(jira, config, url.searchParams.get("key") ?? "");
+  }
   if (url.pathname === "/config") {
     return { sprintRoomUrl: config.team.sprintRoomUrl ?? null };
   }
@@ -379,6 +440,7 @@ async function route(url) {
   if (url.pathname === "/sprint") {
     const id = url.searchParams.get("id");
     if (!id || !/^\d+$/.test(id)) throw new Error("Missing sprint id");
+    if (refresh) cache.delete(`raw:${id}`);
     return cached(`sprint:${id}`, refresh, () => sprintIssues(config, id));
   }
   if (url.pathname === "/sprint-prs") {
@@ -393,6 +455,17 @@ async function route(url) {
   return null;
 }
 
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 64 * 1024) throw new Error("Request too large");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
 NodeHttp.createServer(async (req, res) => {
   console.log(new Date().toISOString(), req.method, req.url, `origin=${req.headers.origin ?? "-"}`);
   const origin = allowedOrigin(req.headers.origin);
@@ -403,10 +476,22 @@ NodeHttp.createServer(async (req, res) => {
       res.setHeader("Access-Control-Allow-Private-Network", "true");
     }
   }
-  if (req.method === "OPTIONS") return res.writeHead(origin ? 204 : 403).end();
-  if (req.method !== "GET") return res.writeHead(405).end();
+  if (req.method === "OPTIONS") {
+    if (!origin) return res.writeHead(403).end();
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-T3-Sprint");
+    return res.writeHead(204).end();
+  }
+  if (req.method !== "GET" && req.method !== "POST") return res.writeHead(405).end();
+  // Writes need a custom header, which forces a CORS preflight that only the app passes, so a
+  // web page can't make the helper change Jira (a form or plain fetch can't set the header).
+  if (req.method === "POST" && (req.headers["x-t3-sprint"] !== "1" || !origin)) {
+    return res.writeHead(403).end();
+  }
   try {
-    const body = await route(new URL(req.url ?? "/", "http://127.0.0.1"));
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const body =
+      req.method === "POST" ? await postRoute(url, await readBody(req)) : await route(url);
     if (body === null) return res.writeHead(404).end();
     res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
   } catch (error) {

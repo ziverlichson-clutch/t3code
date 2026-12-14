@@ -12,8 +12,12 @@ import {
   EyeIcon,
   EyeOffIcon,
   HourglassIcon,
+  LayersIcon,
   ListFilterIcon,
+  LockOpenIcon,
+  MegaphoneIcon,
   RefreshCwIcon,
+  UsersIcon,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -22,7 +26,9 @@ import { m } from "~/i18n/messages";
 import { PULL_REQUEST_STATE_PRESENTATION } from "~/components/pullRequest/pullRequestIcons";
 
 import {
+  type DeliveryGroup,
   errorMessage,
+  fetchSprintDeliveries,
   fetchSprintIssues,
   fetchSprintPullRequests,
   leadingPullRequestState,
@@ -32,6 +38,7 @@ import {
   type SprintList,
   STATUS_DOT,
 } from "./sprintApi";
+import { SprintDigestSheet } from "./SprintDigestSheet";
 import { SprintTicketSheet } from "./SprintTicketSheet";
 
 const POLL_MS = 5 * 60_000;
@@ -39,6 +46,10 @@ const COLLAPSED_KEY = "custom:sprint-section-collapsed";
 const OPEN_GROUPS_KEY = "custom:sprint-open-groups";
 const SHOW_DONE_KEY = "custom:sprint-show-done";
 const BLOCKED_ONLY_KEY = "custom:sprint-blocked-only";
+const GROUP_BY_KEY = "custom:sprint-group-by";
+const NO_DELIVERY = "no-delivery";
+
+type GroupBy = "person" | "delivery";
 const UNASSIGNED = "unassigned";
 
 type Load<T> =
@@ -60,6 +71,39 @@ interface Group {
   readonly name: string;
   readonly issues: ReadonlyArray<SprintIssue>;
   readonly openCount: number;
+  /** For delivery groups: the Product Delivery or epic, with every team's share of it. */
+  readonly delivery?: DeliveryGroup | null;
+}
+
+// Open work first within a group; done keeps Jira's rank order below it.
+const openFirst = (a: SprintIssue, b: SprintIssue) =>
+  (a.statusCategory === "done" ? 1 : 0) - (b.statusCategory === "done" ? 1 : 0);
+
+function groupByDelivery(
+  issues: ReadonlyArray<SprintIssue>,
+  deliveries: ReadonlyArray<DeliveryGroup>,
+): ReadonlyArray<Group> {
+  const byKey = new Map<string, SprintIssue[]>();
+  for (const issue of issues) {
+    const key = issue.delivery?.key ?? NO_DELIVERY;
+    byKey.set(key, [...(byKey.get(key) ?? []), issue]);
+  }
+  return [...byKey.entries()]
+    .map(([key, list]) => {
+      const delivery = deliveries.find((d) => d.key === key) ?? null;
+      const ref = list[0]?.delivery;
+      return {
+        id: key,
+        name:
+          key === NO_DELIVERY ? "No epic or delivery" : (delivery?.summary ?? ref?.summary ?? key),
+        issues: list.toSorted(openFirst),
+        openCount: list.filter((i) => i.statusCategory !== "done").length,
+        delivery,
+      };
+    })
+    .toSorted((a, b) =>
+      a.id === NO_DELIVERY ? 1 : b.id === NO_DELIVERY ? -1 : b.openCount - a.openCount,
+    );
 }
 
 function groupByAssignee(issues: ReadonlyArray<SprintIssue>, me: string): ReadonlyArray<Group> {
@@ -70,13 +114,11 @@ function groupByAssignee(issues: ReadonlyArray<SprintIssue>, me: string): Readon
     group.issues.push(issue);
     byId.set(id, group);
   }
-  // Open work first within a person; done keeps Jira's rank order below it.
-  const rank = (i: SprintIssue) => (i.statusCategory === "done" ? 1 : 0);
   return [...byId.entries()]
     .map(([id, g]) => ({
       id,
       name: g.name,
-      issues: g.issues.toSorted((a, b) => rank(a) - rank(b)),
+      issues: g.issues.toSorted(openFirst),
       openCount: g.issues.filter((i) => i.statusCategory !== "done").length,
     }))
     .toSorted((a, b) => (a.id === me ? -1 : b.id === me ? 1 : a.name.localeCompare(b.name)));
@@ -101,7 +143,37 @@ function blockMarker(blocking: SprintIssue["blocking"]) {
       label: "likely waiting on another team",
     };
   }
+  if (blocking.level === "unblocked") {
+    return {
+      Icon: LockOpenIcon,
+      className: "text-success",
+      label: "unblocked: its blockers are done",
+    };
+  }
   return null;
+}
+
+/** Marks a ticket that's part of a Product Delivery or epic; blue when other teams share it. */
+function DeliveryMarker({
+  issue,
+  group,
+}: {
+  readonly issue: SprintIssue;
+  readonly group: DeliveryGroup | null;
+}) {
+  if (!issue.delivery) return null;
+  const others = group?.teams.filter((t) => !t.ownTeam && t.open > 0) ?? [];
+  return (
+    <LayersIcon
+      className={cn(
+        "size-3 shrink-0",
+        others.length > 0 ? "text-info" : "text-sidebar-muted-foreground opacity-60",
+      )}
+      aria-label={`${issue.delivery.kind}: ${issue.delivery.summary}${
+        others.length > 0 ? `, shared with ${others.map((t) => t.team).join(", ")}` : ""
+      }`}
+    />
+  );
 }
 
 function StatusMarker({ issue }: { readonly issue: SprintIssue }) {
@@ -164,6 +236,10 @@ export function SidebarSprintSection({
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string> | null>(readStoredGroups);
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [digestOpen, setDigestOpen] = useState(false);
+  const [groupBy, setGroupBy] = useState<GroupBy>(() =>
+    localStorage.getItem(GROUP_BY_KEY) === "delivery" ? "delivery" : "person",
+  );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the board's sprints from the local Jira helper
   useEffect(() => {
@@ -236,6 +312,36 @@ export function SidebarSprintSection({
       window.clearInterval(timer);
     };
   }, [sprintId, refreshTick]);
+  // Delivery groups need every team's tickets per epic or delivery, so they load after tickets too.
+  const [loadedDeliveries, setLoadedDeliveries] = useState<{
+    readonly sprintId: number;
+    readonly groups: ReadonlyArray<DeliveryGroup>;
+  } | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the sprint's delivery groups from the local helper
+  useEffect(() => {
+    if (sprintId === null) return;
+    let cancelled = false;
+    const load = (refresh: boolean) =>
+      fetchSprintDeliveries(sprintId, refresh).then(
+        (data) => {
+          if (!cancelled) setLoadedDeliveries({ sprintId, groups: data.groups });
+        },
+        () => undefined,
+      );
+    void load(refreshTick > 0);
+    const timer = window.setInterval(() => void load(false), POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sprintId, refreshTick]);
+  const deliveries =
+    loadedDeliveries !== null && loadedDeliveries.sprintId === sprintId
+      ? loadedDeliveries.groups
+      : [];
+  const deliveryFor = (issue: SprintIssue) =>
+    issue.delivery ? (deliveries.find((d) => d.key === issue.delivery!.key) ?? null) : null;
+
   const prsFor = (key: string): ReadonlyArray<PullRequestRef> =>
     loadedPrs !== null && loadedPrs.sprintId === sprintId ? (loadedPrs.byKey[key] ?? []) : [];
 
@@ -248,6 +354,11 @@ export function SidebarSprintSection({
     const next = !blockedOnly;
     setBlockedOnly(next);
     localStorage.setItem(BLOCKED_ONLY_KEY, next ? "1" : "0");
+  };
+  const toggleGroupBy = () => {
+    const next: GroupBy = groupBy === "person" ? "delivery" : "person";
+    setGroupBy(next);
+    localStorage.setItem(GROUP_BY_KEY, next);
   };
   const toggleShowDone = () => {
     const next = !showDone;
@@ -262,7 +373,12 @@ export function SidebarSprintSection({
   const me = list?.me ?? "";
   const index = list ? list.sprints.findIndex((s) => s.id === sprintId) : -1;
   const sprint = list && index >= 0 ? list.sprints[index] : undefined;
-  const groups = issues.kind === "ready" ? groupByAssignee(issues.data, me) : [];
+  const groups =
+    issues.kind !== "ready"
+      ? []
+      : groupBy === "person"
+        ? groupByAssignee(issues.data, me)
+        : groupByDelivery(issues.data, deliveries);
   // Until the user opens or closes a group, only their own starts open.
   const isGroupOpen = (id: string) => (openGroups ? openGroups.has(id) : id === me);
   const toggleGroup = (id: string) => {
@@ -294,6 +410,26 @@ export function SidebarSprintSection({
           {issues.kind === "ready" ? (
             <span className="tabular-nums opacity-70">{openTotal} open</span>
           ) : null}
+        </button>
+        <button
+          type="button"
+          onClick={() => setDigestOpen(true)}
+          className={iconButton}
+          aria-label="Cross-team blockers digest"
+        >
+          <MegaphoneIcon className="size-3" aria-hidden />
+        </button>
+        <button
+          type="button"
+          onClick={toggleGroupBy}
+          className={iconButton}
+          aria-label={groupBy === "person" ? "Group by delivery" : "Group by person"}
+        >
+          {groupBy === "person" ? (
+            <LayersIcon className="size-3" aria-hidden />
+          ) : (
+            <UsersIcon className="size-3" aria-hidden />
+          )}
         </button>
         <button
           type="button"
@@ -395,6 +531,11 @@ export function SidebarSprintSection({
                 const waitingCount = group.issues.filter(
                   (i) => i.blocking.level === "waiting",
                 ).length;
+                const unblockedCount = group.issues.filter(
+                  (i) => i.blocking.level === "unblocked",
+                ).length;
+                const sharedWith =
+                  group.delivery?.teams.filter((t) => !t.ownTeam && t.open > 0) ?? [];
                 return (
                   <div key={group.id}>
                     <button
@@ -410,10 +551,32 @@ export function SidebarSprintSection({
                         )}
                         aria-hidden
                       />
+                      {groupBy === "delivery" && group.id !== NO_DELIVERY ? (
+                        <LayersIcon
+                          className={cn(
+                            "size-3 shrink-0",
+                            sharedWith.length > 0 ? "text-info" : "text-sidebar-muted-foreground",
+                          )}
+                          aria-label={
+                            sharedWith.length > 0
+                              ? `Shared with ${sharedWith.map((t) => `${t.team} (${t.open} open)`).join(", ")}`
+                              : (group.delivery?.kind ?? "Epic")
+                          }
+                        />
+                      ) : null}
                       <span className="min-w-0 flex-1 truncate font-medium text-sidebar-foreground">
                         {group.name}
-                        {group.id === me ? " (you)" : ""}
+                        {groupBy === "person" && group.id === me ? " (you)" : ""}
                       </span>
+                      {unblockedCount > 0 ? (
+                        <span
+                          className="flex shrink-0 items-center gap-0.5 tabular-nums text-success"
+                          aria-label={`${unblockedCount} unblocked`}
+                        >
+                          <LockOpenIcon className="size-3" aria-hidden />
+                          {unblockedCount}
+                        </span>
+                      ) : null}
                       {blockedCount > 0 ? (
                         <span
                           className="flex shrink-0 items-center gap-0.5 tabular-nums text-destructive"
@@ -467,6 +630,9 @@ export function SidebarSprintSection({
                                 <span className="min-w-0 flex-1 truncate text-sidebar-foreground">
                                   {issue.summary}
                                 </span>
+                                {groupBy === "person" ? (
+                                  <DeliveryMarker issue={issue} group={deliveryFor(issue)} />
+                                ) : null}
                                 <PullRequestBadge prs={prsFor(issue.key)} />
                               </button>
                             </li>
@@ -488,6 +654,18 @@ export function SidebarSprintSection({
         onStartThread={(prompt) => {
           setSelectedKey(null);
           onStartThread(prompt);
+        }}
+        deliveries={deliveries}
+        onJiraChanged={() => setRefreshTick((n) => n + 1)}
+      />
+      <SprintDigestSheet
+        sprintId={sprintId}
+        sprintName={sprint?.name ?? "Sprint"}
+        open={digestOpen}
+        onClose={() => setDigestOpen(false)}
+        onOpenIssue={(key) => {
+          setDigestOpen(false);
+          setSelectedKey(key);
         }}
       />
     </div>

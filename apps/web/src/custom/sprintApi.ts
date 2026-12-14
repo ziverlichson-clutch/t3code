@@ -23,6 +23,9 @@ export interface SprintList {
 }
 
 export interface DependencyRef {
+  /** The Jira link's id, for replacing a "relates to" link with a blocker. */
+  readonly linkId?: string | null;
+  readonly resolvedAt?: string | null;
   readonly relation: string;
   readonly key: string;
   readonly summary: string;
@@ -34,11 +37,17 @@ export interface DependencyRef {
 }
 
 export interface Blocking {
-  /** blocked: an open "is blocked by" ticket or a blocked status; waiting: likely on another team. */
-  readonly level: "blocked" | "waiting" | null;
+  /**
+   * blocked: an open "is blocked by" ticket or a blocked status; waiting: likely on another team;
+   * unblocked: another team's blockers (or a blocked status's blockers) are all done now.
+   */
+  readonly level: "blocked" | "waiting" | "unblocked" | null;
   /** True when the block comes from outside the team (or a dependency status). */
   readonly external: boolean;
+  readonly statusSaysBlocked: boolean;
+  readonly unblockedAt: string | null;
   readonly blockers: ReadonlyArray<DependencyRef>;
+  readonly resolvedBlockers: ReadonlyArray<DependencyRef>;
   readonly waitingOn: ReadonlyArray<DependencyRef>;
   readonly notes: ReadonlyArray<string>;
 }
@@ -53,6 +62,77 @@ export interface SprintIssue {
   readonly points: number | null;
   readonly assignee: Person | null;
   readonly blocking: Blocking;
+  readonly delivery: DeliveryRef | null;
+}
+
+/** The Product Delivery a ticket implements, or else its epic. */
+export interface DeliveryRef {
+  readonly key: string;
+  readonly kind: string;
+  readonly summary: string;
+}
+
+export interface DeliveryTicket extends LinkedIssue {
+  readonly assignee: string | null;
+  readonly team: string | null;
+  readonly ownTeam: boolean;
+}
+
+export interface DeliveryGroup extends DeliveryRef {
+  readonly initiative: { readonly key: string; readonly summary: string } | null;
+  readonly tickets: ReadonlyArray<DeliveryTicket>;
+  readonly teams: ReadonlyArray<{
+    readonly team: string;
+    readonly ownTeam: boolean;
+    readonly open: number;
+    readonly total: number;
+  }>;
+  /** Some other team still has unfinished work in this delivery. */
+  readonly crossTeam: boolean;
+}
+
+export interface DigestItem {
+  readonly key: string;
+  readonly summary: string;
+  readonly status: string;
+  readonly assignee: string | null;
+  readonly since: string | null;
+  readonly blocker: {
+    readonly key: string;
+    readonly summary: string;
+    readonly status: string;
+    readonly assignee: string | null;
+    readonly linkedAs?: string;
+  } | null;
+}
+
+export interface Digest {
+  readonly generatedAt: string;
+  readonly site: string;
+  readonly blockedByTeam: ReadonlyArray<{
+    readonly team: string;
+    readonly items: ReadonlyArray<DigestItem>;
+  }>;
+  readonly waiting: ReadonlyArray<{
+    readonly key: string;
+    readonly summary: string;
+    readonly assignee: string | null;
+    readonly relatedTo: ReadonlyArray<{ readonly key: string; readonly team: string | null }>;
+  }>;
+  readonly unblocked: ReadonlyArray<{
+    readonly key: string;
+    readonly summary: string;
+    readonly status: string;
+    readonly assignee: string | null;
+    readonly unblockedAt: string | null;
+  }>;
+}
+
+export interface Transition {
+  readonly id: string;
+  readonly name: string;
+  readonly to: string;
+  readonly toCategory: string;
 }
 
 export type PullRequestState = "open" | "draft" | "merged" | "closed";
@@ -149,6 +229,49 @@ export const fetchSprintPullRequests = (sprintId: number, refresh: boolean) =>
     readonly sprintId: number;
     readonly byKey: Readonly<Record<string, ReadonlyArray<PullRequestRef>>>;
   }>(`/sprint-prs?id=${sprintId}`, refresh);
+
+export const fetchSprintDeliveries = (sprintId: number, refresh: boolean) =>
+  get<{
+    readonly deliveryByIssue: Readonly<Record<string, string>>;
+    readonly groups: ReadonlyArray<DeliveryGroup>;
+  }>(`/sprint-deliveries?id=${sprintId}`, refresh);
+
+export const fetchDigest = (sprintId: number, refresh: boolean) =>
+  get<Digest>(`/digest?id=${sprintId}`, refresh);
+
+export const fetchTransitions = (key: string) =>
+  get<{ readonly key: string; readonly transitions: ReadonlyArray<Transition> }>(
+    `/transitions?key=${encodeURIComponent(key)}`,
+    false,
+  );
+
+/** Jira writes. The custom header is what the helper requires before it changes anything. */
+async function post(path: string, body: unknown): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`${PROXY}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-T3-Sprint": "1" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("Jira helper isn't running (tools/jira-sprint-proxy).");
+  }
+  if (response.status === 403) throw new Error("The Jira helper refused the change.");
+  const result = (await response.json()) as { error?: string };
+  if (result.error) throw new Error(result.error);
+}
+
+export const addBlocker = (input: {
+  readonly issueKey: string;
+  readonly blockerKey: string;
+  readonly replaceLinkId?: string | null;
+}) => post("/add-blocker", input);
+
+export const transitionIssue = (input: {
+  readonly issueKey: string;
+  readonly transitionId: string;
+}) => post("/transition", input);
 
 export const fetchSprintRoomUrl = () =>
   get<{ readonly sprintRoomUrl: string | null }>("/config", false).then(

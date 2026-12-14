@@ -5,6 +5,7 @@ import {
   BanIcon,
   ExternalLinkIcon,
   HourglassIcon,
+  LockOpenIcon,
   MessageSquarePlusIcon,
   RefreshCwIcon,
 } from "lucide-react";
@@ -21,8 +22,13 @@ import { openWebLinkInApp } from "./sprintRoom";
 import {
   errorMessage,
   fetchIssue,
+  addBlocker,
+  type DeliveryGroup,
   type DependencyRef,
+  fetchTransitions,
   type IssueDetails,
+  type Transition,
+  transitionIssue,
   type LinkedIssue,
   type PullRequest,
   STATUS_DOT,
@@ -176,18 +182,208 @@ function DependencyRow({
   );
 }
 
-/** Blockers, likely cross-team waits, Jira hygiene notes, and other teams' work in the epic. */
-function Dependencies({
+/** A Jira write behind a second click, with its own busy and error state. */
+function ConfirmButton({
+  label,
+  confirmLabel,
+  run,
+  onDone,
+}: {
+  readonly label: string;
+  readonly confirmLabel: string;
+  readonly run: () => Promise<void>;
+  readonly onDone: () => void;
+}) {
+  const [phase, setPhase] = useState<"idle" | "confirm" | "busy">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const click = () => {
+    if (phase === "idle") {
+      setPhase("confirm");
+      setError(null);
+      return;
+    }
+    if (phase !== "confirm") return;
+    setPhase("busy");
+    run().then(
+      () => {
+        setPhase("idle");
+        onDone();
+      },
+      (cause: unknown) => {
+        setPhase("idle");
+        setError(errorMessage(cause));
+      },
+    );
+  };
+  return (
+    <span className="flex shrink-0 flex-col items-end gap-0.5">
+      <Button
+        size="xs"
+        variant={phase === "confirm" ? "default" : "outline"}
+        disabled={phase === "busy"}
+        onClick={click}
+        onBlur={() => setPhase((p) => (p === "confirm" ? "idle" : p))}
+      >
+        {phase === "busy" ? "Saving…" : phase === "confirm" ? confirmLabel : label}
+      </Button>
+      {error ? <span className="max-w-48 text-destructive text-xs">{error}</span> : null}
+    </span>
+  );
+}
+
+/** Moves a ticket whose blocked status is stale, through the ticket's own workflow transitions. */
+function StatusFix({
   issue,
-  onOpen,
+  onChanged,
 }: {
   readonly issue: IssueDetails;
+  readonly onChanged: () => void;
+}) {
+  const [transitions, setTransitions] = useState<ReadonlyArray<Transition> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    fetchTransitions(issue.key).then(
+      (data) => setTransitions(data.transitions),
+      (cause: unknown) => setError(errorMessage(cause)),
+    );
+  if (transitions === null) {
+    return (
+      <div className="flex flex-col gap-1">
+        <Button size="xs" variant="outline" className="self-start" onClick={() => void load()}>
+          Move out of {issue.status}…
+        </Button>
+        {error ? <span className="text-destructive text-xs">{error}</span> : null}
+      </div>
+    );
+  }
+  const options = transitions.filter((t) => t.to !== issue.status && t.toCategory !== "done");
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-muted-foreground text-xs">Move to</span>
+      {options.map((t) => (
+        <ConfirmButton
+          key={t.id}
+          label={t.to}
+          confirmLabel={`Move to ${t.to}?`}
+          run={() => transitionIssue({ issueKey: issue.key, transitionId: t.id })}
+          onDone={onChanged}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** Other teams' open tickets this one may depend on: same epic, same delivery. */
+function blockerCandidates(
+  issue: IssueDetails,
+  delivery: DeliveryGroup | null,
+): ReadonlyArray<DependencyRef> {
+  const seen = new Set([issue.key, ...issue.blocking.blockers.map((b) => b.key)]);
+  const out: DependencyRef[] = [];
+  const push = (dep: DependencyRef) => {
+    if (seen.has(dep.key) || dep.statusCategory === "done") return;
+    seen.add(dep.key);
+    out.push(dep);
+  };
+  for (const dep of issue.blocking.waitingOn) push(dep);
+  for (const group of issue.epicOtherTeams) {
+    for (const other of group.issues) {
+      push({ ...other, relation: "same epic", team: group.team, otherTeam: true });
+    }
+  }
+  for (const ticket of delivery?.tickets ?? []) {
+    if (!ticket.ownTeam) push({ ...ticket, relation: "same delivery", otherTeam: true });
+  }
+  return out;
+}
+
+function AddBlocker({
+  issue,
+  delivery,
+  onOpen,
+  onChanged,
+}: {
+  readonly issue: IssueDetails;
+  readonly delivery: DeliveryGroup | null;
   readonly onOpen: (key: string) => void;
+  readonly onChanged: () => void;
+}) {
+  const [typedKey, setTypedKey] = useState("");
+  const candidates = blockerCandidates(issue, delivery);
+  const typed = typedKey.trim().toUpperCase();
+  const typedValid = /^[A-Z][A-Z0-9_]+-\d+$/.test(typed) && typed !== issue.key;
+  return (
+    <details className="-mx-2">
+      <summary className="cursor-pointer list-none rounded-md px-2 py-1 text-muted-foreground text-xs hover:bg-muted">
+        Add a blocker…
+      </summary>
+      <div className="flex flex-col gap-1 pt-1">
+        <div className="flex items-center gap-2 px-2">
+          <input
+            value={typedKey}
+            onChange={(event) => setTypedKey(event.target.value)}
+            placeholder="Ticket key, e.g. CLUT-123"
+            aria-label="Blocker ticket key"
+            className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 font-mono text-xs"
+          />
+          {typedValid ? (
+            <ConfirmButton
+              label="Blocked by this"
+              confirmLabel={`Blocked by ${typed}?`}
+              run={() => addBlocker({ issueKey: issue.key, blockerKey: typed })}
+              onDone={() => {
+                setTypedKey("");
+                onChanged();
+              }}
+            />
+          ) : null}
+        </div>
+        {candidates.length === 0 ? (
+          <p className="px-2 text-muted-foreground text-xs">
+            No other team has open work in this epic or delivery.
+          </p>
+        ) : (
+          <>
+            <p className="px-2 text-muted-foreground text-xs">
+              Other teams' open work in this epic or delivery
+            </p>
+            {candidates.slice(0, 15).map((dep) => (
+              <div key={dep.key} className="flex items-center gap-1 pe-2">
+                <div className="min-w-0 flex-1">
+                  <DependencyRow dep={dep} onOpen={onOpen} />
+                </div>
+                <ConfirmButton
+                  label="Blocked by this"
+                  confirmLabel="Confirm"
+                  run={() => addBlocker({ issueKey: issue.key, blockerKey: dep.key })}
+                  onDone={onChanged}
+                />
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    </details>
+  );
+}
+
+/** Blockers, likely cross-team waits, Jira hygiene notes and fixes, and other teams' work. */
+function Dependencies({
+  issue,
+  delivery,
+  onOpen,
+  onChanged,
+}: {
+  readonly issue: IssueDetails;
+  readonly delivery: DeliveryGroup | null;
+  readonly onOpen: (key: string) => void;
+  readonly onChanged: () => void;
 }) {
   const { blocking, epicOtherTeams } = issue;
-  if (blocking.level === null && blocking.notes.length === 0 && epicOtherTeams.length === 0) {
-    return null;
-  }
+  if (issue.statusCategory === "done") return null;
+  const unblockedBy = blocking.resolvedBlockers.filter(
+    (b) => b.otherTeam || blocking.statusSaysBlocked,
+  );
   const headline =
     blocking.level === "blocked" && blocking.external
       ? {
@@ -207,12 +403,21 @@ function Dependencies({
               tone: "border-warning/40 bg-warning/5",
               text: "Likely waiting on another team",
             }
-          : null;
+          : blocking.level === "unblocked"
+            ? {
+                Icon: LockOpenIcon,
+                tone: "border-success/40 bg-success/5",
+                text: `Unblocked: ${unblockedBy.map((b) => b.key).join(", ")} done${
+                  blocking.unblockedAt ? ` on ${formatDate(blocking.unblockedAt)}` : ""
+                }`,
+              }
+            : null;
   const otherTeamCount = epicOtherTeams.reduce((n, t) => n + t.issues.length, 0);
+  const staleStatus = blocking.statusSaysBlocked && blocking.blockers.length === 0;
   return (
     <Section title="Dependencies">
       {headline ? (
-        <div className={cn("flex flex-col gap-1 rounded-lg border p-3", headline.tone)}>
+        <div className={cn("flex flex-col gap-1.5 rounded-lg border p-3", headline.tone)}>
           <p className="flex items-center gap-2 font-medium text-sm">
             <headline.Icon className="size-4 shrink-0" aria-hidden />
             {headline.text}
@@ -222,14 +427,15 @@ function Dependencies({
               {note}
             </p>
           ))}
+          {staleStatus ? <StatusFix issue={issue} onChanged={onChanged} /> : null}
         </div>
-      ) : blocking.notes.length > 0 ? (
+      ) : (
         blocking.notes.map((note) => (
           <p key={note} className="text-muted-foreground text-xs">
             {note}
           </p>
         ))
-      ) : null}
+      )}
       {blocking.blockers.length > 0 ? (
         <div className="-mx-2 flex flex-col">
           <p className="px-2 text-muted-foreground text-xs">Is blocked by</p>
@@ -242,10 +448,27 @@ function Dependencies({
         <div className="-mx-2 flex flex-col">
           <p className="px-2 text-muted-foreground text-xs">Related open work in other teams</p>
           {blocking.waitingOn.map((dep) => (
-            <DependencyRow key={dep.key} dep={dep} onOpen={onOpen} />
+            <div key={dep.key} className="flex items-center gap-1 pe-2">
+              <div className="min-w-0 flex-1">
+                <DependencyRow dep={dep} onOpen={onOpen} />
+              </div>
+              <ConfirmButton
+                label="Make it a blocker"
+                confirmLabel={`Replace “${dep.relation}”?`}
+                run={() =>
+                  addBlocker({
+                    issueKey: issue.key,
+                    blockerKey: dep.key,
+                    replaceLinkId: dep.linkId ?? null,
+                  })
+                }
+                onDone={onChanged}
+              />
+            </div>
           ))}
         </div>
       ) : null}
+      <AddBlocker issue={issue} delivery={delivery} onOpen={onOpen} onChanged={onChanged} />
       {otherTeamCount > 0 ? (
         <details className="group -mx-2">
           <summary className="cursor-pointer list-none rounded-md px-2 py-1 text-muted-foreground text-xs hover:bg-muted">
@@ -274,6 +497,68 @@ function Dependencies({
   );
 }
 
+/** The Product Delivery or epic this ticket is part of, with every team's share of it. */
+function DeliverySection({
+  delivery,
+  selfKey,
+  onOpen,
+}: {
+  readonly delivery: DeliveryGroup;
+  readonly selfKey: string;
+  readonly onOpen: (key: string) => void;
+}) {
+  const others = delivery.tickets.filter((t) => t.key !== selfKey && t.statusCategory !== "done");
+  return (
+    <Section title={delivery.kind}>
+      <button
+        type="button"
+        onClick={() => onOpen(delivery.key)}
+        className="-mx-2 flex flex-col rounded-md px-2 py-1 text-left text-sm hover:bg-muted"
+      >
+        <span className="truncate">
+          <span className="font-mono text-muted-foreground text-xs">{delivery.key}</span>{" "}
+          {delivery.summary}
+        </span>
+        {delivery.initiative ? (
+          <span className="truncate text-muted-foreground text-xs">
+            Initiative: {delivery.initiative.summary || delivery.initiative.key}
+          </span>
+        ) : null}
+      </button>
+      <div className="flex flex-wrap gap-1.5">
+        {delivery.teams.map((team) => (
+          <span
+            key={team.team}
+            className={cn(
+              "rounded-md border px-1.5 py-0.5 text-xs",
+              team.ownTeam ? "bg-muted/40" : team.open > 0 ? "border-info/40 bg-info/5" : "",
+            )}
+          >
+            {team.team} {team.open} open / {team.total}
+          </span>
+        ))}
+      </div>
+      {others.length > 0 ? (
+        <details className="-mx-2">
+          <summary className="cursor-pointer list-none rounded-md px-2 py-1 text-muted-foreground text-xs hover:bg-muted">
+            {others.length} other open ticket{others.length === 1 ? "" : "s"} in this{" "}
+            {delivery.kind.toLowerCase()}
+          </summary>
+          <div className="flex flex-col">
+            {others.slice(0, 30).map((t) => (
+              <DependencyRow
+                key={t.key}
+                dep={{ ...t, relation: "same delivery", otherTeam: !t.ownTeam }}
+                onOpen={onOpen}
+              />
+            ))}
+          </div>
+        </details>
+      ) : null}
+    </Section>
+  );
+}
+
 function Section({
   title,
   children,
@@ -294,11 +579,17 @@ export function SprintTicketSheet({
   onOpenIssue,
   onClose,
   onStartThread,
+  deliveries,
+  onJiraChanged,
 }: {
   readonly issueKey: string | null;
   readonly onOpenIssue: (key: string) => void;
   readonly onClose: () => void;
   readonly onStartThread: (prompt: string) => void;
+  /** The sprint's delivery groups, to place this ticket in its Product Delivery or epic. */
+  readonly deliveries: ReadonlyArray<DeliveryGroup>;
+  /** Called after a Jira write here, so the sprint list can reload. */
+  readonly onJiraChanged: () => void;
 }) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [refreshTick, setRefreshTick] = useState(0);
@@ -324,6 +615,12 @@ export function SprintTicketSheet({
   const current = state.kind !== "loading" && state.key === issueKey ? state : null;
   const issue = current?.kind === "ready" ? current.issue : null;
   const loadError = current?.kind === "error" ? current.message : null;
+  const delivery =
+    issue === null
+      ? null
+      : (deliveries.find((d) => d.tickets.some((t) => t.key === issue.key)) ??
+        deliveries.find((d) => d.key === issue.parent?.key) ??
+        null);
 
   return (
     <Sheet open={issueKey !== null} onOpenChange={(open) => (open ? undefined : onClose())}>
@@ -430,7 +727,18 @@ export function SprintTicketSheet({
                   </div>
                 ) : null}
               </dl>
-              <Dependencies issue={issue} onOpen={onOpenIssue} />
+              <Dependencies
+                issue={issue}
+                delivery={delivery}
+                onOpen={onOpenIssue}
+                onChanged={() => {
+                  setRefreshTick((n) => n + 1);
+                  onJiraChanged();
+                }}
+              />
+              {delivery ? (
+                <DeliverySection delivery={delivery} selfKey={issue.key} onOpen={onOpenIssue} />
+              ) : null}
               <Section title="Description">
                 <Blocks blocks={issue.description} />
               </Section>
