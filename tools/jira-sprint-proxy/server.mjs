@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// Custom frontend helper: serves "my open sprint tickets" from Jira to the T3 sidebar.
-// Jira Cloud's REST API sends no CORS headers, so the renderer cannot call it directly.
-// Listens on 127.0.0.1 only. Credentials come from a 0600 JSON file, never from the frontend:
-//   ~/.config/t3-sprint/credentials.json  { "site", "email", "token", "project" }
+// Serves my open Jira sprint tickets to the T3 sidebar; Jira Cloud sends no CORS headers.
+// Binds 127.0.0.1 only. Credentials: ~/.config/t3-sprint/credentials.json (mode 600) with
+// site, email, token, project, and cloudId when the token is scoped (read:jira-work).
 import * as NodeHttp from "node:http";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -36,7 +35,11 @@ async function mySprint() {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.body;
   const c = readCredentials();
   const jql = `project = "${c.project}" AND sprint in openSprints() AND assignee = currentUser() ORDER BY statusCategory ASC, Rank ASC`;
-  const res = await fetch(`${c.site.replace(/\/$/, "")}/rest/api/3/search/jql`, {
+  // A scoped token (read:jira-work) only works through the API gateway, addressed by cloud id.
+  const apiBase = c.cloudId
+    ? `https://api.atlassian.com/ex/jira/${c.cloudId}`
+    : c.site.replace(/\/$/, "");
+  const res = await fetch(`${apiBase}/rest/api/3/search/jql`, {
     method: "POST",
     headers: {
       Authorization: `Basic ${Buffer.from(`${c.email}:${c.token}`).toString("base64")}`,
