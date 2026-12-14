@@ -11,10 +11,12 @@ import * as NodePath from "node:path";
 import { blockingFor, fetchLinkedIssues, TEAM_FIELD } from "./blocking.mjs";
 import { deliveryOf, sprintDeliveries } from "./deliveries.mjs";
 import { buildDigest } from "./digest.mjs";
+import { makeInsights, moveToSprint } from "./insights.mjs";
 import { addBlocker, listTransitions, transitionIssue } from "./writes.mjs";
 import { pullRequestsByKey, pullRequestsForKey } from "./github.mjs";
 
 const PORT = Number(process.env.T3_SPRINT_PORT ?? 47621);
+const SPRINT_FIELD = "customfield_10020";
 const CONFIG_DIR = NodePath.join(NodeOS.homedir(), ".config", "t3-sprint");
 const CACHE_MS = 60_000;
 const PAST_SPRINTS = 4;
@@ -122,6 +124,11 @@ async function sprintIssuesRaw(config, sprintId) {
     "assignee",
     "issuelinks",
     "parent",
+    "created",
+    "updated",
+    "resolutiondate",
+    "statuscategorychangedate",
+    SPRINT_FIELD,
     config.pointsField,
   ];
   const issues = [];
@@ -171,12 +178,21 @@ async function sprintIssues(config, sprintId) {
 const PR_LOOKBACK_MS = 21 * 86_400_000;
 
 // Answered separately from the tickets, since GitHub's search takes far longer than Jira.
-async function sprintPullRequests(config, sprintId) {
+async function sprintPullRequestIndex(config, sprintId) {
   if (!config.github) throw new Error("No GitHub repos in team.json");
   const sprint = await jira(config, `/rest/agile/1.0/sprint/${Number(sprintId)}`);
   const start = sprint.startDate ? Date.parse(sprint.startDate) : Date.now();
   const since = new Date(Math.min(start, Date.now()) - PR_LOOKBACK_MS);
-  const byKey = await pullRequestsByKey(config.github, config.project, since);
+  return pullRequestsByKey(config.github, config.project, since);
+}
+
+async function sprintPullRequests(config, sprintId) {
+  const byKey = await cached(
+    `prfull:${sprintId}`,
+    false,
+    () => sprintPullRequestIndex(config, sprintId),
+    PRS_CACHE_MS,
+  );
   const slim = {};
   for (const [key, prs] of Object.entries(byKey)) {
     slim[key] = prs.map(({ repo, number, state, url }) => ({ repo, number, state, url }));
@@ -408,6 +424,7 @@ function allowedOrigin(origin) {
 
 const cache = new Map();
 const PRS_CACHE_MS = 5 * 60_000;
+const HUB_CACHE_MS = 2 * 60_000;
 const inFlight = new Map();
 async function cached(key, refresh, load, ttl = CACHE_MS) {
   const hit = cache.get(key);
@@ -432,13 +449,21 @@ function sprintParam(url) {
 
 // After a write, everything derived from Jira may be stale.
 function forgetJira() {
-  for (const key of cache.keys()) if (!key.startsWith("sprint-prs:")) cache.delete(key);
+  for (const key of cache.keys()) {
+    if (!key.startsWith("sprint-prs:") && !key.startsWith("prfull:") && key !== "openprs")
+      cache.delete(key);
+  }
 }
 
 async function postRoute(url, body) {
   const config = readConfig();
   if (url.pathname === "/add-blocker") {
     const result = await addBlocker(jira, config, body);
+    forgetJira();
+    return result;
+  }
+  if (url.pathname === "/move-to-sprint") {
+    const result = await moveToSprint(jira, config, body);
     forgetJira();
     return result;
   }
@@ -453,6 +478,47 @@ async function postRoute(url, body) {
 async function route(url) {
   const refresh = url.searchParams.get("refresh") === "1";
   const config = readConfig();
+  if (url.pathname.startsWith("/hub/")) {
+    const id = sprintParam(url);
+    if (refresh) {
+      for (const key of [
+        `raw:${id}`,
+        `changelog:${id}`,
+        `prfull:${id}`,
+        "openprs",
+        `sprintinfo:${id}`,
+      ]) {
+        cache.delete(key);
+      }
+    }
+    const insights = makeInsights({
+      jira,
+      config,
+      cached,
+      sprintIssuesRaw,
+      sprintIssues,
+      listSprints: (c) => cached("sprints", false, () => listSprints(c)),
+      prIndex: (sprintId) =>
+        cached(
+          `prfull:${sprintId}`,
+          false,
+          () => sprintPullRequestIndex(config, sprintId),
+          PRS_CACHE_MS,
+        ),
+    });
+    const view = url.pathname.slice("/hub/".length);
+    if (view === "person") {
+      const account = url.searchParams.get("account") ?? "";
+      return cached(
+        `hub:person:${id}:${account}`,
+        refresh,
+        () => insights.person(id, account),
+        HUB_CACHE_MS,
+      );
+    }
+    if (!["today", "drift", "health", "reviews"].includes(view)) return null;
+    return cached(`hub:${view}:${id}`, refresh, () => insights[view](id), HUB_CACHE_MS);
+  }
   if (url.pathname === "/sprint-deliveries") {
     const id = sprintParam(url);
     return cached(
@@ -494,6 +560,7 @@ async function route(url) {
   if (url.pathname === "/sprint-prs") {
     const id = url.searchParams.get("id");
     if (!id || !/^\d+$/.test(id)) throw new Error("Missing sprint id");
+    if (refresh) cache.delete(`prfull:${id}`);
     return cached(`sprint-prs:${id}`, refresh, () => sprintPullRequests(config, id), PRS_CACHE_MS);
   }
   if (url.pathname === "/issue") {

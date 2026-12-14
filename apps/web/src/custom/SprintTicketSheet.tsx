@@ -19,6 +19,7 @@ import { m } from "~/i18n/messages";
 
 import type { RepoRef } from "./repoProjects";
 import { openWebLinkInApp, useSprintConfig } from "./sprintRoom";
+import { ConfirmButton } from "./sprintUi";
 
 import {
   errorMessage,
@@ -228,55 +229,6 @@ function StartThreadButtons({
         </Button>
       ))}
     </>
-  );
-}
-
-/** A Jira write behind a second click, with its own busy and error state. */
-function ConfirmButton({
-  label,
-  confirmLabel,
-  run,
-  onDone,
-}: {
-  readonly label: string;
-  readonly confirmLabel: string;
-  readonly run: () => Promise<void>;
-  readonly onDone: () => void;
-}) {
-  const [phase, setPhase] = useState<"idle" | "confirm" | "busy">("idle");
-  const [error, setError] = useState<string | null>(null);
-  const click = () => {
-    if (phase === "idle") {
-      setPhase("confirm");
-      setError(null);
-      return;
-    }
-    if (phase !== "confirm") return;
-    setPhase("busy");
-    run().then(
-      () => {
-        setPhase("idle");
-        onDone();
-      },
-      (cause: unknown) => {
-        setPhase("idle");
-        setError(errorMessage(cause));
-      },
-    );
-  };
-  return (
-    <span className="flex shrink-0 flex-col items-end gap-0.5">
-      <Button
-        size="xs"
-        variant={phase === "confirm" ? "default" : "outline"}
-        disabled={phase === "busy"}
-        onClick={click}
-        onBlur={() => setPhase((p) => (p === "confirm" ? "idle" : p))}
-      >
-        {phase === "busy" ? "Saving…" : phase === "confirm" ? confirmLabel : label}
-      </Button>
-      {error ? <span className="max-w-48 text-destructive text-xs">{error}</span> : null}
-    </span>
   );
 }
 

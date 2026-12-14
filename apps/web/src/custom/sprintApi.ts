@@ -291,6 +291,185 @@ export interface SprintConfig {
   readonly github: { readonly owner: string; readonly repos: ReadonlyArray<string> } | null;
 }
 
+export interface TicketBrief {
+  readonly key: string;
+  readonly summary: string;
+  readonly status: string;
+  readonly statusCategory: string;
+  readonly assignee: string | null;
+  readonly assigneeId: string | null;
+  readonly points: number | null;
+  readonly updated: string | null;
+}
+
+export interface TodayView {
+  readonly since: string;
+  readonly changed: ReadonlyArray<
+    TicketBrief & {
+      readonly events: ReadonlyArray<{
+        readonly kind: string;
+        readonly text: string;
+        readonly by: string | null;
+        readonly at: string;
+        readonly url?: string;
+      }>;
+    }
+  >;
+  readonly untouched: ReadonlyArray<TicketBrief & { readonly idleDays: number }>;
+}
+
+export interface DriftItem extends TicketBrief {
+  readonly kind:
+    | "merged-open"
+    | "done-pr-open"
+    | "stale-progress"
+    | "review-waiting"
+    | "changes-unaddressed"
+    | "ci-failing";
+  readonly severity: number;
+  readonly message: string;
+  readonly pr?: {
+    readonly repo: string;
+    readonly number: number;
+    readonly url: string;
+    readonly title: string;
+  };
+  /** "done": the ticket should probably move to a done status. */
+  readonly fix?: "done";
+}
+
+export interface PersonLoad {
+  readonly accountId: string;
+  readonly name: string;
+  readonly open: number;
+  readonly openPoints: number;
+  readonly done: number;
+  readonly donePoints: number;
+  readonly unestimated: number;
+  readonly typical: { readonly tickets: number; readonly points: number } | null;
+}
+
+export interface HealthView {
+  readonly sprint: {
+    readonly id: number;
+    readonly name: string;
+    readonly goal: string | null;
+    readonly state: string;
+    readonly startDate: string | null;
+    readonly endDate: string | null;
+  };
+  readonly counts: {
+    readonly total: number;
+    readonly rejected: number;
+    readonly done: number;
+    readonly open: number;
+  };
+  readonly throughputSprints: ReadonlyArray<string>;
+  readonly load: ReadonlyArray<PersonLoad>;
+  readonly carryOver: ReadonlyArray<
+    TicketBrief & { readonly sprints: number; readonly firstSprint: string | null }
+  >;
+  readonly scopeAdded: ReadonlyArray<
+    TicketBrief & { readonly addedAt: string; readonly by: string | null }
+  >;
+  readonly hygiene: {
+    readonly unestimated: ReadonlyArray<TicketBrief>;
+    readonly noEpic: ReadonlyArray<TicketBrief>;
+    readonly unassigned: ReadonlyArray<{
+      readonly key: string;
+      readonly summary: string;
+      readonly status: string;
+    }>;
+  };
+  readonly nextSprint: { readonly id: number; readonly name: string } | null;
+  readonly unfinished: ReadonlyArray<TicketBrief>;
+}
+
+export interface ReviewPr {
+  readonly repo: string;
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly author: string | null;
+  readonly authorName: string | null;
+  readonly isDraft: boolean;
+  readonly ageDays: number;
+  readonly idleDays: number;
+  readonly decision: string | null;
+  readonly ci: string | null;
+  readonly keys: ReadonlyArray<string>;
+  readonly waitingOn: ReadonlyArray<{
+    readonly login: string;
+    readonly name: string;
+    readonly team: boolean;
+  }>;
+  readonly reviewed: ReadonlyArray<{
+    readonly login: string;
+    readonly name: string;
+    readonly state: string;
+  }>;
+}
+
+export interface ReviewsView {
+  readonly logins: Readonly<Record<string, string>>;
+  readonly prs: ReadonlyArray<ReviewPr>;
+  readonly pendingByReviewer: ReadonlyArray<{
+    readonly name: string;
+    readonly count: number;
+    readonly prs: ReadonlyArray<string>;
+  }>;
+  readonly failing: ReadonlyArray<ReviewPr>;
+}
+
+export interface PersonView {
+  readonly accountId: string;
+  readonly name: string;
+  readonly login: string | null;
+  readonly typical: { readonly tickets: number; readonly points: number } | null;
+  readonly throughputSprints: ReadonlyArray<string>;
+  readonly open: ReadonlyArray<
+    TicketBrief & { readonly blocking: Blocking | null; readonly sprints: number }
+  >;
+  readonly done: ReadonlyArray<TicketBrief>;
+  readonly rejected: number;
+  readonly prsOpen: ReadonlyArray<ReviewPr>;
+  readonly prsMerged: ReadonlyArray<{
+    readonly key: string;
+    readonly repo: string;
+    readonly number: number;
+    readonly title: string;
+    readonly url: string;
+    readonly mergedAt: string | null;
+  }>;
+  readonly reviewsPending: ReadonlyArray<ReviewPr>;
+  readonly reviewsGiven: ReadonlyArray<{
+    readonly repo: string;
+    readonly number: number;
+    readonly title: string;
+    readonly url: string;
+    readonly author: string | null;
+  }>;
+}
+
+const hub = <T>(view: string, sprintId: number, refresh: boolean, extra = "") =>
+  get<T>(`/hub/${view}?id=${sprintId}${extra}`, refresh);
+
+export const fetchToday = (sprintId: number, refresh: boolean) =>
+  hub<TodayView>("today", sprintId, refresh);
+export const fetchDrift = (sprintId: number, refresh: boolean) =>
+  hub<{ readonly items: ReadonlyArray<DriftItem> }>("drift", sprintId, refresh);
+export const fetchHealth = (sprintId: number, refresh: boolean) =>
+  hub<HealthView>("health", sprintId, refresh);
+export const fetchReviews = (sprintId: number, refresh: boolean) =>
+  hub<ReviewsView>("reviews", sprintId, refresh);
+export const fetchPerson = (sprintId: number, accountId: string, refresh: boolean) =>
+  hub<PersonView>("person", sprintId, refresh, `&account=${encodeURIComponent(accountId)}`);
+
+export const moveToSprint = (input: {
+  readonly sprintId: number;
+  readonly keys: ReadonlyArray<string>;
+}) => post("/move-to-sprint", input);
+
 export const fetchSprintConfig = () => get<SprintConfig>("/config", false);
 
 export const fetchIssue = (key: string, refresh: boolean) =>

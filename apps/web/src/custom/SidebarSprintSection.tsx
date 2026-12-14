@@ -13,6 +13,8 @@ import {
   EyeOffIcon,
   HourglassIcon,
   LayersIcon,
+  LayoutDashboardIcon,
+  TriangleAlertIcon,
   ListFilterIcon,
   LockOpenIcon,
   MegaphoneIcon,
@@ -27,7 +29,9 @@ import { PULL_REQUEST_STATE_PRESENTATION } from "~/components/pullRequest/pullRe
 
 import {
   type DeliveryGroup,
+  type DriftItem,
   errorMessage,
+  fetchDrift,
   fetchSprintDeliveries,
   fetchSprintIssues,
   fetchSprintPullRequests,
@@ -40,6 +44,7 @@ import {
 } from "./sprintApi";
 import type { RepoRef } from "./repoProjects";
 import { SprintDigestSheet } from "./SprintDigestSheet";
+import { SprintHubSheet } from "./SprintHubSheet";
 import { SprintTicketSheet } from "./SprintTicketSheet";
 
 const POLL_MS = 5 * 60_000;
@@ -198,6 +203,40 @@ function StatusMarker({ issue }: { readonly issue: SprintIssue }) {
   return <Icon className={cn("size-3 shrink-0", marker.className)} aria-hidden />;
 }
 
+const NOTIFIED_KEY = "custom:sprint-notified-unblocked";
+
+/**
+ * Notifies once per ticket that turned unblocked. The first run only remembers what's already
+ * unblocked, so opening the app doesn't replay old news.
+ */
+function notifyUnblocked(unblocked: ReadonlyArray<SprintIssue>, open: (key: string) => void): void {
+  const stored = localStorage.getItem(NOTIFIED_KEY);
+  const seen = new Set<string>(stored ? (JSON.parse(stored) as string[]) : []);
+  const fresh = stored === null ? [] : unblocked.filter((i) => !seen.has(i.key));
+  for (const issue of unblocked) seen.add(issue.key);
+  localStorage.setItem(NOTIFIED_KEY, JSON.stringify([...seen].slice(-500)));
+  if (fresh.length === 0 || typeof Notification === "undefined") return;
+  const show = () => {
+    for (const issue of fresh.slice(0, 5)) {
+      const done = issue.blocking.resolvedBlockers.map((b) => b.key).join(", ");
+      const notification = new Notification(`${issue.key} is unblocked`, {
+        body: `${issue.summary}\n${issue.assignee?.name ?? "Unassigned"}${done ? ` · ${done} done` : ""}`,
+        tag: `unblocked:${issue.key}`,
+      });
+      notification.addEventListener("click", () => {
+        window.focus();
+        open(issue.key);
+      });
+    }
+  };
+  if (Notification.permission === "granted") show();
+  else if (Notification.permission !== "denied") {
+    void Notification.requestPermission().then((permission) => {
+      if (permission === "granted") show();
+    });
+  }
+}
+
 function PullRequestBadge({ prs }: { readonly prs: ReadonlyArray<PullRequestRef> }) {
   const state = leadingPullRequestState(prs);
   if (state === null) return null;
@@ -242,6 +281,7 @@ export function SidebarSprintSection({
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [digestOpen, setDigestOpen] = useState(false);
+  const [hubOpen, setHubOpen] = useState(false);
   const [groupBy, setGroupBy] = useState<GroupBy>(() =>
     localStorage.getItem(GROUP_BY_KEY) === "delivery" ? "delivery" : "person",
   );
@@ -344,6 +384,52 @@ export function SidebarSprintSection({
     loadedDeliveries !== null && loadedDeliveries.sprintId === sprintId
       ? loadedDeliveries.groups
       : [];
+  // Jira vs GitHub drift marks rows too. CI failures stay in the hub; they'd mark half the list.
+  const [loadedDrift, setLoadedDrift] = useState<{
+    readonly sprintId: number;
+    readonly byKey: ReadonlyMap<string, ReadonlyArray<DriftItem>>;
+  } | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls Jira/GitHub drift from the local helper
+  useEffect(() => {
+    if (sprintId === null) return;
+    let cancelled = false;
+    const load = (refresh: boolean) =>
+      fetchDrift(sprintId, refresh).then(
+        (data) => {
+          if (cancelled) return;
+          const byKey = new Map<string, DriftItem[]>();
+          for (const item of data.items) {
+            if (item.kind === "ci-failing") continue;
+            byKey.set(item.key, [...(byKey.get(item.key) ?? []), item]);
+          }
+          setLoadedDrift({ sprintId, byKey });
+        },
+        () => undefined,
+      );
+    void load(refreshTick > 0);
+    const timer = window.setInterval(() => void load(false), POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sprintId, refreshTick]);
+  const driftFor = (key: string): ReadonlyArray<DriftItem> =>
+    loadedDrift !== null && loadedDrift.sprintId === sprintId
+      ? (loadedDrift.byKey.get(key) ?? [])
+      : [];
+
+  // A desktop notification when one of the team's tickets becomes unblocked.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies about Jira changes the poll just loaded
+  useEffect(() => {
+    if (loaded === null || loaded.result.kind !== "ready") return;
+    const active =
+      sprints.kind === "ready" &&
+      sprints.data.sprints.find((s) => s.id === loaded.sprintId)?.state === "active";
+    if (!active) return;
+    const unblocked = loaded.result.data.filter((i) => i.blocking.level === "unblocked");
+    notifyUnblocked(unblocked, setSelectedKey);
+  }, [loaded, sprints]);
+
   const deliveryFor = (issue: SprintIssue) =>
     issue.delivery ? (deliveries.find((d) => d.key === issue.delivery!.key) ?? null) : null;
 
@@ -522,6 +608,14 @@ export function SidebarSprintSection({
         {groupBy === "person" && !options.nested ? (
           <DeliveryMarker issue={issue} group={deliveryFor(issue)} />
         ) : null}
+        {driftFor(issue.key).length > 0 ? (
+          <TriangleAlertIcon
+            className="size-3 shrink-0 text-warning"
+            aria-label={`Jira and GitHub disagree: ${driftFor(issue.key)
+              .map((d) => d.message)
+              .join("; ")}`}
+          />
+        ) : null}
         <PullRequestBadge prs={prsFor(issue.key)} />
       </button>
     );
@@ -547,6 +641,14 @@ export function SidebarSprintSection({
           {issues.kind === "ready" ? (
             <span className="tabular-nums opacity-70">{openTotal} open</span>
           ) : null}
+        </button>
+        <button
+          type="button"
+          onClick={() => setHubOpen(true)}
+          className={iconButton}
+          aria-label="Sprint hub"
+        >
+          <LayoutDashboardIcon className="size-3" aria-hidden />
         </button>
         <button
           type="button"
@@ -619,6 +721,11 @@ export function SidebarSprintSection({
                 <span className="w-full truncate text-xs text-sidebar-foreground">
                   {sprint.name}
                 </span>
+                {sprint.goal ? (
+                  <span className="w-full truncate text-2xs text-sidebar-foreground/80">
+                    Goal: {sprint.goal}
+                  </span>
+                ) : null}
                 <span className="text-2xs text-sidebar-muted-foreground">
                   {sprint.state === "active"
                     ? "Active"
@@ -771,6 +878,16 @@ export function SidebarSprintSection({
           onStartThread(prompt, repo);
         }}
         deliveries={deliveries}
+        onJiraChanged={() => setRefreshTick((n) => n + 1)}
+      />
+      <SprintHubSheet
+        open={hubOpen}
+        sprintId={sprintId}
+        sprintName={sprint?.name ?? "Sprint"}
+        me={me}
+        onClose={() => setHubOpen(false)}
+        onOpenIssue={setSelectedKey}
+        onStartThread={(prompt) => onStartThread(prompt, null)}
         onJiraChanged={() => setRefreshTick((n) => n + 1)}
       />
       <SprintDigestSheet

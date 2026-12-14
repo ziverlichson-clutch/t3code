@@ -55,7 +55,7 @@ const PR_FIELDS = `
 // The sprint-wide index skips review state, which makes GitHub's search much slower.
 const LIGHT_FIELDS = `
   ... on PullRequest {
-    number title body url state isDraft updatedAt mergedAt
+    number title body url state isDraft createdAt updatedAt mergedAt
     author { login }
     repository { name }
   }`;
@@ -95,10 +95,65 @@ function summarize(pr, owner) {
             : "open",
     review: pr.reviewDecision ?? null,
     author: pr.author?.login ?? null,
+    createdAt: pr.createdAt ?? null,
     updatedAt: pr.updatedAt,
     mergedAt: pr.mergedAt ?? null,
     owner,
   };
+}
+
+// Review and CI state for open PRs: who is asked, who answered, and how the last commit's checks did.
+const RICH_FIELDS = `
+  ... on PullRequest {
+    number title body url state isDraft createdAt updatedAt reviewDecision
+    author { login }
+    repository { name }
+    reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
+    latestReviews(first: 10) { nodes { author { login } state submittedAt } }
+    commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+  }`;
+
+/** Open PRs updated in the last `days` days, with reviewers, reviews and CI state. */
+export async function openPullRequestsRich(github, project, days = 45) {
+  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  const perRepo = await Promise.all(
+    github.repos.map((repo) =>
+      searchPullRequests(
+        `repo:${github.owner}/${repo} is:pr is:open updated:>=${since}`,
+        MAX_PRS_PER_REPO,
+        RICH_FIELDS,
+      ),
+    ),
+  );
+  return perRepo.flat().map((pr) => {
+    const lastCommit = pr.commits?.nodes?.[0]?.commit;
+    return {
+      ...summarize(pr, github.owner),
+      keys: [...keysIn(pr, project)],
+      requested: (pr.reviewRequests?.nodes ?? [])
+        .map((n) => n.requestedReviewer?.login)
+        .filter(Boolean),
+      reviews: (pr.latestReviews?.nodes ?? []).map((r) => ({
+        login: r.author?.login ?? null,
+        state: r.state,
+        submittedAt: r.submittedAt,
+      })),
+      lastCommitAt: lastCommit?.committedDate ?? null,
+      ci: lastCommit?.statusCheckRollup?.state ?? null,
+    };
+  });
+}
+
+/** PRs a person reviewed recently, for 1:1 prep. */
+export async function reviewsBy(github, login, days = 14) {
+  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  const repos = github.repos.map((repo) => `repo:${github.owner}/${repo}`).join(" ");
+  const prs = await searchPullRequests(
+    `is:pr reviewed-by:${login} -author:${login} updated:>=${since} ${repos}`,
+    100,
+    LIGHT_FIELDS,
+  );
+  return prs.map((pr) => summarize(pr, github.owner));
 }
 
 function keysIn(pr, project) {
