@@ -1,9 +1,10 @@
 // Personal fork, English only.
 /* oxlint-disable t3code/no-untranslated-copy */
 /** Custom frontend: small pieces shared by the sprint panels. */
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 
 import { errorMessage, fetchTransitions, type Transition, transitionIssue } from "./sprintApi";
 
@@ -129,5 +130,23 @@ export function TicketKey({
     >
       {ticketKey}
     </button>
+  );
+}
+
+/** A small row icon that explains itself on hover (and to screen readers). */
+export function IconHint({
+  label,
+  children,
+}: {
+  readonly label: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <SharedTooltipTrigger
+      render={<span className="flex shrink-0 items-center" aria-label={label} role="img" />}
+      label={label}
+    >
+      {children}
+    </SharedTooltipTrigger>
   );
 }

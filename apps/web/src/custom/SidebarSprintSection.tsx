@@ -44,6 +44,7 @@ import {
 } from "./sprintApi";
 import type { RepoRef } from "./repoProjects";
 import { SprintDigestSheet } from "./SprintDigestSheet";
+import { IconHint } from "./sprintUi";
 import { SprintHubSheet } from "./SprintHubSheet";
 import { SprintTicketSheet } from "./SprintTicketSheet";
 
@@ -173,15 +174,21 @@ function DeliveryMarker({
   if (!issue.delivery) return null;
   const others = group?.teams.filter((t) => !t.ownTeam && t.open > 0) ?? [];
   return (
-    <LayersIcon
-      className={cn(
-        "size-3 shrink-0",
-        others.length > 0 ? "text-info" : "text-sidebar-muted-foreground opacity-60",
-      )}
-      aria-label={`${issue.delivery.kind}: ${issue.delivery.summary}${
-        others.length > 0 ? `, shared with ${others.map((t) => t.team).join(", ")}` : ""
+    <IconHint
+      label={`Part of ${issue.delivery.kind} ${issue.delivery.key}: ${issue.delivery.summary}${
+        others.length > 0
+          ? `. Other teams with open work in it: ${others.map((t) => `${t.team} (${t.open})`).join(", ")}`
+          : ""
       }`}
-    />
+    >
+      <LayersIcon
+        className={cn(
+          "size-3",
+          others.length > 0 ? "text-info" : "text-sidebar-muted-foreground opacity-60",
+        )}
+        aria-hidden
+      />
+    </IconHint>
   );
 }
 
@@ -200,7 +207,16 @@ function StatusMarker({ issue }: { readonly issue: SprintIssue }) {
     );
   }
   const Icon = marker.Icon;
-  return <Icon className={cn("size-3 shrink-0", marker.className)} aria-hidden />;
+  const b = issue.blocking;
+  const related =
+    b.level === "unblocked" ? b.resolvedBlockers : b.blockers.length > 0 ? b.blockers : b.waitingOn;
+  const detail = related.map((d) => `${d.key} (${d.team ?? "no team"}, ${d.status})`).join(", ");
+  const label = `${marker.label.charAt(0).toUpperCase()}${marker.label.slice(1)}${detail ? `: ${detail}` : b.statusSaysBlocked ? `: status is ${issue.status}` : ""}`;
+  return (
+    <IconHint label={label}>
+      <Icon className={cn("size-3", marker.className)} aria-hidden />
+    </IconHint>
+  );
 }
 
 const NOTIFIED_KEY = "custom:sprint-notified-unblocked";
@@ -242,14 +258,19 @@ function PullRequestBadge({ prs }: { readonly prs: ReadonlyArray<PullRequestRef>
   if (state === null) return null;
   const presentation = PULL_REQUEST_STATE_PRESENTATION[state];
   const Icon = presentation.Icon;
+  const label = prs
+    .map(
+      (pr) =>
+        `${pr.repo}#${pr.number} ${m(PULL_REQUEST_STATE_PRESENTATION[pr.state].label).toLowerCase()}`,
+    )
+    .join(", ");
   return (
-    <span
-      className={cn("flex shrink-0 items-center gap-0.5 text-2xs", presentation.toneClassName)}
-      aria-label={`${prs.length} pull request${prs.length === 1 ? "" : "s"}, ${m(presentation.label).toLowerCase()}`}
-    >
-      <Icon className="size-3" aria-hidden />
-      {prs.length > 1 ? <span className="tabular-nums">{prs.length}</span> : null}
-    </span>
+    <IconHint label={`Pull request${prs.length === 1 ? "" : "s"}: ${label}`}>
+      <span className={cn("flex items-center gap-0.5 text-2xs", presentation.toneClassName)}>
+        <Icon className="size-3" aria-hidden />
+        {prs.length > 1 ? <span className="tabular-nums">{prs.length}</span> : null}
+      </span>
+    </IconHint>
   );
 }
 
@@ -595,26 +616,28 @@ export function SidebarSprintSection({
           </span>
         ) : null}
         {options.childCount ? (
-          <span
-            className="flex shrink-0 items-center gap-0.5 rounded border border-sidebar-border px-1 text-2xs text-sidebar-muted-foreground"
-            aria-label={`${issue.type}, ${options.childCount} ${
+          <IconHint
+            label={`${issue.type} with ${options.childCount} ${
               isProductDelivery(issue) ? "implementing ticket" : "child work item"
             }${options.childCount === 1 ? "" : "s"} in this sprint`}
           >
-            <LayersIcon className="size-2.5" aria-hidden />
-            {options.childCount}
-          </span>
+            <span className="flex items-center gap-0.5 rounded border border-sidebar-border px-1 text-2xs text-sidebar-muted-foreground">
+              <LayersIcon className="size-2.5" aria-hidden />
+              {options.childCount}
+            </span>
+          </IconHint>
         ) : null}
         {groupBy === "person" && !options.nested ? (
           <DeliveryMarker issue={issue} group={deliveryFor(issue)} />
         ) : null}
         {driftFor(issue.key).length > 0 ? (
-          <TriangleAlertIcon
-            className="size-3 shrink-0 text-warning"
-            aria-label={`Jira and GitHub disagree: ${driftFor(issue.key)
+          <IconHint
+            label={`Jira and GitHub disagree: ${driftFor(issue.key)
               .map((d) => d.message)
               .join("; ")}`}
-          />
+          >
+            <TriangleAlertIcon className="size-3 text-warning" aria-hidden />
+          </IconHint>
         ) : null}
         <PullRequestBadge prs={prsFor(issue.key)} />
       </button>
